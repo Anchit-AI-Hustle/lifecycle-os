@@ -94,6 +94,9 @@ test('the press goes straight to Google with an ID-token request that returns to
   const q = Object.fromEntries(u.searchParams);
   expect(q).toMatchObject({ client_id: CLIENT, redirect_uri: ORIGIN + '/', response_type: 'id_token', scope: 'openid email profile', prompt: 'select_account' });
   expect(q.state).toMatch(/^[0-9a-f]{64}$/);
+  // The press's own navigation must LAND before the test starts another: a goto issued while the
+  // browser is still on its way to Google is interrupted by it (CI runs 46211556171, 46211590460).
+  await page.waitForURL(/^https:\/\/accounts\.google\.com\//, { waitUntil: 'domcontentloaded', timeout: 15000 });
   // Back on the app's origin: what this tab kept, and that Google got only the hash.
   await page.goto(`${ORIGIN}/404.html`, { waitUntil: 'domcontentloaded' });
   const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('lc-google-idtoken') || 'null'));
