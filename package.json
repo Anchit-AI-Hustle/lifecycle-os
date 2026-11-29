@@ -85,7 +85,7 @@
     "@vercel/speed-insights": "^2.1.0",
     "google-auth-library": "^11.3.4",
     "googleapis": "^189.0.0",
-    "imapflow": "^2.8.0",
+    "imapflow": "^2.12.2",
     "mailparser": "^3.14.3",
     "mediabunny": "1.66.4",
     "pixelmatch": "^8.0.0",
