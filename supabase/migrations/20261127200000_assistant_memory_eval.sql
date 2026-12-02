@@ -24,7 +24,7 @@ revoke insert, update, delete on public.assistant_memory from authenticated;
 grant select on public.assistant_memory to authenticated;
 drop policy if exists assistant_memory_read on public.assistant_memory;
 create policy assistant_memory_read on public.assistant_memory for select to authenticated
-  using (public.is_brand_member(workspace_id) and (user_id = auth.uid() or shared));
+  using (public.is_brand_member(workspace_id, auth.uid()) and (user_id = auth.uid() or shared));
 
 create table if not exists public.ai_eval_runs (
   id            uuid primary key default gen_random_uuid(),
@@ -42,4 +42,4 @@ revoke insert, update, delete on public.ai_eval_runs from authenticated;
 grant select on public.ai_eval_runs to authenticated;
 drop policy if exists ai_eval_runs_read on public.ai_eval_runs;
 create policy ai_eval_runs_read on public.ai_eval_runs for select to authenticated
-  using (public.is_brand_member(workspace_id));
+  using (public.is_brand_member(workspace_id, auth.uid()));
