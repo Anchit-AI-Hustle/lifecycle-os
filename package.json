@@ -82,7 +82,7 @@
     "@mediabunny/aac-encoder": "1.66.1",
     "@neondatabase/serverless": "^1.2.1",
     "@sparticuz/chromium": "153.0.0",
-    "@vercel/speed-insights": "^2.1.0",
+    "@vercel/speed-insights": "^2.1.1",
     "google-auth-library": "^11.3.4",
     "googleapis": "^190.0.0",
     "imapflow": "^2.12.2",
