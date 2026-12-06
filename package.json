@@ -86,7 +86,7 @@
     "google-auth-library": "^11.3.4",
     "googleapis": "^190.0.0",
     "imapflow": "^2.12.2",
-    "mailparser": "^3.15.0",
+    "mailparser": "^3.15.2",
     "mediabunny": "1.66.4",
     "pixelmatch": "^8.0.0",
     "playwright-core": "^1.63.0",
