@@ -38,6 +38,17 @@ import { ROW_CAP, ROW_STOP, PER_STORE, rowFromFeed, feedPage, regionOf, currency
 
 const STORE_KINDS = ['shopify_public', 'site_crawl', 'storefront', 'site'];
 
+// Stores whose own product feed refuses the read, recorded so /status shows
+// reality instead of a queue that can never drain. Nothing is paused or deleted
+// on their account: their catalogue rows stay exactly as they are, and the reason
+// is here so the next person does not rediscover it by running a crawl.
+const UNSUPPORTED = {
+  '715628ef-c6cb-48d8-9487-c81b106e8ae8': { state: 'unsupported', reason: 'no public product feed: /products.json answers 404' }, // Nik Bakers
+  '97aaadca-4f7c-4689-a71e-cb2c34a7b366': { state: 'unsupported', reason: 'no public product feed: /products.json answers 404' }, // The Economic Times
+  'f926963c-eda9-4e38-b82e-2d4d44931fb3': { state: 'unsupported', reason: 'no public product feed: /products.json answers 404' }, // Parwah
+  '8298f5f2-045f-4f30-89cc-4e5362f2a8d2': { state: 'blocked', reason: 'the store refuses the read: HTTP 403' }, // Nykaa
+};
+
 // Never crawled by the cron, whatever their cursor says. See the header.
 const PAUSED_WORKSPACES = [
   '79e76f07-3c18-4a3f-9153-b054da881ece', // Lenskart, 6,818 rows
@@ -94,7 +105,10 @@ async function status(env) {
   } else {
     const rowsAll = Array.isArray(ws.data) ? ws.data : [];
     const paused = rowsAll.filter((w) => w && PAUSED_WORKSPACES.indexOf(w.id) >= 0).map((w) => ({ id: w.id, name: w.name }));
-    const rows = rowsAll.filter((w) => !w || PAUSED_WORKSPACES.indexOf(w.id) < 0);
+    const unsupported = rowsAll
+      .filter((w) => w && UNSUPPORTED[w.id])
+      .map((w) => ({ id: w.id, name: w.name, state: UNSUPPORTED[w.id].state, reason: UNSUPPORTED[w.id].reason }));
+    const rows = rowsAll.filter((w) => !w || (PAUSED_WORKSPACES.indexOf(w.id) < 0 && !UNSUPPORTED[w.id]));
     const storeRows = rows.filter((w) => {
       const kind = w && w.catalog_source && w.catalog_source.kind;
       return kind && STORE_KINDS.indexOf(String(kind)) >= 0;
@@ -117,6 +131,7 @@ async function status(env) {
         : null,
       never_imported: withUrl.filter((w) => !lastAt(w)).length,
       paused_not_crawled: paused,
+      unsupported: unsupported,
     };
   }
 
@@ -315,8 +330,11 @@ async function targets(cfg) {
   const ws = await rest(cfg, 'brand_workspaces?select=id,name,website,regions,catalog_source,catalog_import&limit=1000');
   if (!ws.ok) return { ok: false, status: ws.status, error: ws.raw };
   const rows = Array.isArray(ws.data) ? ws.data : [];
+  const skipped = rows
+    .filter((w) => w && UNSUPPORTED[w.id])
+    .map((w) => ({ id: w.id, name: w.name, state: UNSUPPORTED[w.id].state, reason: UNSUPPORTED[w.id].reason }));
   const list = rows
-    .filter((w) => w && PAUSED_WORKSPACES.indexOf(w.id) < 0)
+    .filter((w) => w && PAUSED_WORKSPACES.indexOf(w.id) < 0 && !UNSUPPORTED[w.id])
     .filter((w) => {
       const kind = w.catalog_source && w.catalog_source.kind;
       return kind && STORE_KINDS.indexOf(String(kind)) >= 0;
@@ -329,7 +347,7 @@ async function targets(cfg) {
       currency: currencyOf(regionOf(w)),
     }))
     .filter((t) => t.base);
-  return { ok: true, targets: list };
+  return { ok: true, targets: list, skipped: skipped };
 }
 
 async function productsTotal(cfg) {
@@ -348,7 +366,7 @@ async function dryRun(env) {
   if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
   const t = await targets(cfg);
   if (!t.ok) return json({ ok: false, status: t.status, error: t.error }, 502);
-  const out = { ok: true, read_only: true, row_cap: ROW_CAP, per_store: PER_STORE, row_stop: ROW_STOP, products_total_now: await productsTotal(cfg), stores: [] };
+  const out = { ok: true, read_only: true, row_cap: ROW_CAP, per_store: PER_STORE, row_stop: ROW_STOP, products_total_now: await productsTotal(cfg), skipped_unsupported: t.skipped, stores: [] };
   for (const s of t.targets) {
     const page = await feedPage(s.base, 1, 250);
     out.stores.push({
@@ -369,11 +387,10 @@ async function dryRun(env) {
 }
 
 // The write. Token guarded, capped, and it stops rather than finishes.
-async function runFeed(env, request) {
+async function runFeed(env, authorized) {
   const cfg = envOf(env);
   if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
-  const token = request.headers.get('x-cron-token') || '';
-  if (!env.CRON_TOKEN || token !== env.CRON_TOKEN) return json({ ok: false, error: 'forbidden' }, 403);
+  if (!authorized) return json({ ok: false, error: 'forbidden' }, 403);
   const t = await targets(cfg);
   if (!t.ok) return json({ ok: false, status: t.status, error: t.error }, 502);
 
@@ -461,15 +478,31 @@ async function runFeed(env, request) {
 }
 
 export default {
+  // The Cron Trigger path. Same function the manual run uses, so a scheduled run
+  // and a manual run cannot drift apart.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runFeed(env, true));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/status' || url.pathname === '/') return status(env);
     if (url.pathname === '/inspect') return inspect(env);
     if (url.pathname === '/counts') return counts(env);
     if (url.pathname === '/dry-run') return dryRun(env);
+    // Exercise the scheduled code path without waiting for the clock.
+    if (url.pathname === '/run-scheduled') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      const token = request.headers.get('x-cron-token') || '';
+      const res = await runFeed(env, !!env.CRON_TOKEN && token === env.CRON_TOKEN);
+      const h = new Headers(res.headers);
+      Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
+      return new Response(res.body, { status: res.status, headers: h });
+    }
     if (url.pathname === '/crawl-feed') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-      const res = await runFeed(env, request);
+      const token = request.headers.get('x-cron-token') || '';
+      const res = await runFeed(env, !!env.CRON_TOKEN && token === env.CRON_TOKEN);
       const h = new Headers(res.headers);
       Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
       return new Response(res.body, { status: res.status, headers: h });
