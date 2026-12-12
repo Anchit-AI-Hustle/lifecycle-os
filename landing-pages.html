@@ -816,7 +816,16 @@ ${notes ? `<p class="story">${e(notes)}</p>` : `<p class="story">${e(brandTaglin
         return;
       }
       btn.disabled = true;
-      status.textContent = 'Writing your landing page with AI…';
+      // The AI page takes about a minute, so keep the status line moving with
+      // elapsed seconds. A still line reads as a dead screen.
+      const _t0 = Date.now();
+      const _tick = setInterval(() => {
+        const secs = Math.round((Date.now() - _t0) / 1000);
+        status.textContent = secs < 15
+          ? 'Writing your landing page with AI… ' + secs + 's'
+          : 'Still writing your landing page, this takes about a minute… ' + secs + 's';
+      }, 1000);
+      status.textContent = 'Writing your landing page with AI… 0s';
       // ONE page per ticked market (2026-10-12): each request carries exactly
       // one market, each page is saved and listed under its own market.
       const buildOne = async (market) => {
@@ -858,6 +867,7 @@ ${notes ? `<p class="story">${e(notes)}</p>` : `<p class="story">${e(brandTaglin
       } catch (err) {
         window.LifecycleFailure.show(status, err, { title: 'No landing page was generated' });
       }
+      clearInterval(_tick);
       btn.disabled = false;
     });
   });
