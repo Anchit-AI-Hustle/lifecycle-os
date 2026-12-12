@@ -32,10 +32,74 @@ const json = (body, status = 200) =>
 // Free-tier models, tried in order. Both are on the Gemini free tier.
 const MODELS = ['gemini-2.0-flash', 'gemini-flash-latest'];
 
+// On-platform free provider: Cloudflare Workers AI, through the AI binding. No
+// API key, no third-party account, and the free plan includes a daily Neuron
+// allowance. This is tried first for every call. Two open models, the bigger one
+// first because a landing page is a long, instruction-heavy generation.
+const AI_MODELS = ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct'];
+
+async function workersAI(env, systemPrompt, userMessage, { jsonMode = false, maxTokens = 4096 } = {}) {
+  if (!env || !env.AI) throw new Error('workers-ai: no AI binding on this Worker');
+  const sys = jsonMode
+    ? systemPrompt + '\nReturn ONLY one JSON object. No prose, no markdown fences.'
+    : systemPrompt;
+  let lastError = null;
+  for (const model of AI_MODELS) {
+    try {
+      const res = await env.AI.run(model, {
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: userMessage }],
+        max_tokens: maxTokens,
+        temperature: 0.7,
+      });
+      const raw = typeof res === 'string' ? res : (res && (res.response !== undefined ? res.response : res.result));
+      const out = typeof raw === 'string' ? raw : (raw ? JSON.stringify(raw) : '');
+      if (out.trim()) return out.trim();
+      lastError = new Error(`${model}: empty completion`);
+    } catch (e) {
+      lastError = new Error(`${model}: ${String((e && e.message) || e)}`);
+    }
+  }
+  throw lastError || new Error('workers-ai: no model answered');
+}
+
+// Keyless free provider: Pollinations' OpenAI-compatible endpoint. No key, no
+// account, but capped at 100 replies a day per IP, and Workers egress IPs are
+// shared, so it is a second choice behind Workers AI and ahead of Gemini.
+async function pollinations(systemPrompt, userMessage, { jsonMode = false, maxTokens = 4096 } = {}) {
+  const r = await fetch('https://text.pollinations.ai/openai', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'openai',
+      messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userMessage }],
+      max_tokens: maxTokens,
+      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+    }),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`pollinations: HTTP ${r.status} ${text.slice(0, 160)}`);
+  let data = null;
+  try { data = JSON.parse(text); } catch { return String(text).trim(); }
+  const out = (((data.choices || [])[0] || {}).message || {}).content || '';
+  if (!out) throw new Error('pollinations: empty completion');
+  return String(out).trim();
+}
+
 async function gemini(env, systemPrompt, userMessage, { jsonMode = false, maxTokens = 4096 } = {}) {
+  let lastKeyless = null;
+  try {
+    return await workersAI(env, systemPrompt, userMessage, { jsonMode, maxTokens });
+  } catch (e) {
+    lastKeyless = e;
+  }
+  try {
+    return await pollinations(systemPrompt, userMessage, { jsonMode, maxTokens });
+  } catch (e) {
+    lastKeyless = new Error(String(lastKeyless && lastKeyless.message) + ' | ' + String((e && e.message) || e));
+  }
   const key = env.GEMINI_API_KEY;
   if (!key) {
-    const err = new Error('GEMINI_API_KEY is not set on this Worker');
+    const err = new Error('No free provider answered and GEMINI_API_KEY is not set on this Worker. Providers said: ' + String(lastKeyless && lastKeyless.message || lastKeyless));
     err.code = 'no_key';
     throw err;
   }
