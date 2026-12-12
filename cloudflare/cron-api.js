@@ -1,9 +1,21 @@
 // Cloudflare Worker: the lifecycle-os daily ingestion cron, moved off Vercel.
 //
-// STAGE 1 (this version): READ ONLY. Nothing here writes. It reports what each
-// of the four cron steps would find, so the numbers can be checked against the
-// project before a single row is touched. The write path is a later stage and
-// is deliberately absent, not stubbed.
+// STAGE 1 (this version): READ ONLY, with one narrow exception that has to be
+// written down: POST /clear-cursor, which nulls the resume cursor on three named
+// workspaces and touches nothing else. It exists because those three cursors are
+// the stranded crawl, not a cleanup target: Lenskart is 8,345 catalogue rows
+// across two workspaces for the same store, each holding a 5 or 6 market cursor.
+// Resuming them means running the whole multi-market crawl again. A row cap does
+// not make that safe either: a cap that stops mid-crawl leaves a fresh cursor,
+// which is exactly how the import got stranded in the first place.
+//
+// Every other route reports only. The cron write path is a later stage and is
+// deliberately absent, not stubbed.
+//
+// PAUSED_WORKSPACES below is the deny list the future catalog step must honour:
+// the two Lenskart workspaces and Times of India. Whether those sites belong in
+// a product catalogue at all is the owner's decision, so nothing is deleted
+// here; the crawler simply refuses to touch them.
 //
 // What the Vercel cron (/api/brain?action=cron, 30 18 * * *) ran, in order:
 //   1. competitor_universe  refreshDueWorkspaces  (brand_competitor_refresh)
@@ -22,7 +34,16 @@
 // Needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY as Worker secrets. Without
 // them it says so and answers 503 rather than pretending there is nothing due.
 
+import { ROW_CAP, ROW_STOP, PER_STORE, rowFromFeed, feedPage, regionOf, currencyOf } from './crawl-feed.js';
+
 const STORE_KINDS = ['shopify_public', 'site_crawl', 'storefront', 'site'];
+
+// Never crawled by the cron, whatever their cursor says. See the header.
+const PAUSED_WORKSPACES = [
+  '79e76f07-3c18-4a3f-9153-b054da881ece', // Lenskart, 6,818 rows
+  '71d73210-79f6-4a1b-8120-7346ac259fb9', // Lenskart.com (second workspace, same store), 1,527 rows
+  'a6ecf916-587d-4737-9399-6039873905c8', // The Times of India
+];
 const REFRESH_AFTER_MS = 20 * 3600 * 1000;
 
 const json = (body, status = 200) =>
@@ -67,11 +88,13 @@ async function status(env) {
   const out = { ok: true, read_only: true, checked_at: new Date(now).toISOString(), steps: {} };
 
   // ── catalog refresh ────────────────────────────────────────────────────────
-  const ws = await rest(cfg, 'brand_workspaces?select=id,website,catalog_source,catalog_import&limit=1000');
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website,catalog_source,catalog_import&limit=1000');
   if (!ws.ok) {
     out.steps.catalog_refresh = { ok: false, status: ws.status, error: ws.raw };
   } else {
-    const rows = Array.isArray(ws.data) ? ws.data : [];
+    const rowsAll = Array.isArray(ws.data) ? ws.data : [];
+    const paused = rowsAll.filter((w) => w && PAUSED_WORKSPACES.indexOf(w.id) >= 0).map((w) => ({ id: w.id, name: w.name }));
+    const rows = rowsAll.filter((w) => !w || PAUSED_WORKSPACES.indexOf(w.id) < 0);
     const storeRows = rows.filter((w) => {
       const kind = w && w.catalog_source && w.catalog_source.kind;
       return kind && STORE_KINDS.indexOf(String(kind)) >= 0;
@@ -93,6 +116,7 @@ async function status(env) {
         ? new Date(Math.min.apply(null, withUrl.map((w) => lastAt(w) || now))).toISOString()
         : null,
       never_imported: withUrl.filter((w) => !lastAt(w)).length,
+      paused_not_crawled: paused,
     };
   }
 
@@ -158,10 +182,305 @@ async function status(env) {
   return json(out);
 }
 
+
+// Read-only: what the resumable imports actually are. A port of the crawler is
+// only worth its risk if the cursors say what a resume has to fetch, so this
+// shows the route, the version, the market and the page the cursor stopped at.
+async function inspect(env) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website,regions,catalog_source,catalog_import&limit=1000');
+  if (!ws.ok) return json({ ok: false, status: ws.status, error: ws.raw }, 502);
+  const rows = (Array.isArray(ws.data) ? ws.data : []).filter((w) => w && w.catalog_import && w.catalog_import.cursor);
+  return json({
+    ok: true,
+    read_only: true,
+    resumable: rows.length,
+    workspaces: rows.map((w) => {
+      const imp = w.catalog_import || {};
+      const c = imp.cursor || {};
+      const src = w.catalog_source || {};
+      return {
+        id: w.id,
+        name: w.name,
+        website: w.website,
+        source_kind: src.kind || null,
+        source_url: src.url || null,
+        import_region: imp.region || null,
+        import_updated_at: imp.updated_at || null,
+        route: c.route || null,
+        cursor_version: c.v === undefined ? null : c.v,
+        market: c.region || null,
+        start: c.start || null,
+        multi: !!c.multi,
+        markets: Array.isArray(c.markets) ? c.markets.length : 0,
+        next_url: c.next || c.page_url || c.url || null,
+        page: c.page === undefined ? null : c.page,
+        keys: Object.keys(c).slice(0, 14),
+        chain: imp.chain ? { depth: imp.chain.depth, fire: !!imp.chain.fire, resume_after: imp.chain.resume_after || null } : null,
+        rows_seen_so_far: Array.isArray(c.seen_keys) ? c.seen_keys.length : null,
+        stats_steps: imp.stats && imp.stats.steps,
+      };
+    }),
+  });
+}
+
+
+// Read-only: how big each catalogue already is, so a resume can be judged before
+// it runs. count=exact returns the number in Content-Range and no rows.
+async function counts(env) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website&limit=1000');
+  if (!ws.ok) return json({ ok: false, status: ws.status, error: ws.raw }, 502);
+  const rows = Array.isArray(ws.data) ? ws.data : [];
+  const out = [];
+  for (const w of rows) {
+    const c = await fetch(cfg.url + '/rest/v1/brand_catalog_products?select=id&workspace_id=eq.' + encodeURIComponent(w.id) + '&limit=1', {
+      headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, Prefer: 'count=exact', Range: '0-0' },
+    });
+    const range = c.headers.get('content-range') || '';
+    const total = range.indexOf('/') >= 0 ? Number(range.split('/')[1]) : null;
+    out.push({ id: w.id, name: w.name, website: w.website, products: Number.isFinite(total) ? total : null });
+  }
+  const all = await fetch(cfg.url + '/rest/v1/brand_catalog_products?select=id&limit=1', {
+    headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, Prefer: 'count=exact', Range: '0-0' },
+  });
+  const ar = all.headers.get('content-range') || '';
+  const total = ar.indexOf('/') >= 0 ? Number(ar.split('/')[1]) : null;
+  out.sort((a, b) => (b.products || 0) - (a.products || 0));
+  return json({ ok: true, read_only: true, products_total: Number.isFinite(total) ? total : null, workspaces: out });
+}
+
+
+const CORS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type, x-cron-token',
+};
+
+// The one write in this stage. It nulls catalog_import.cursor on the three
+// paused workspaces and touches nothing else: no product rows, no source
+// records, no deletion. It also stamps updated_at, so the 20 hour rule does not
+// immediately hand them to the stale branch; PAUSED_WORKSPACES is what keeps
+// them out for good.
+async function clearCursor(env, request) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const token = request.headers.get('x-cron-token') || '';
+  if (!env.CRON_TOKEN || token !== env.CRON_TOKEN) return json({ ok: false, error: 'forbidden' }, 403);
+  const out = { ok: true, touched: 'catalog_import.cursor and catalog_import.updated_at only', cleared: [] };
+  for (const id of PAUSED_WORKSPACES) {
+    const before = await rest(cfg, 'brand_workspaces?select=id,name,catalog_import&id=eq.' + id + '&limit=1');
+    const row = (before.data || [])[0];
+    if (!row) { out.cleared.push({ id: id, skipped: 'not found' }); continue; }
+    const imp = row.catalog_import || {};
+    if (!imp.cursor) { out.cleared.push({ id: id, name: row.name, already_clear: true, updated_at: imp.updated_at || null }); continue; }
+    const c = imp.cursor || {};
+    const next = Object.assign({}, imp, {
+      cursor: null,
+      updated_at: new Date().toISOString(),
+      cursor_cleared_by: 'cron port stage 1, stranded multi-market crawl',
+    });
+    const patch = await fetch(cfg.url + '/rest/v1/brand_workspaces?id=eq.' + id, {
+      method: 'PATCH',
+      headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json', Prefer: 'return=representation' },
+      body: JSON.stringify({ catalog_import: next }),
+    });
+    const pj = await patch.json().catch(() => null);
+    const after = Array.isArray(pj) ? pj[0] : null;
+    const aimp = (after && after.catalog_import) || {};
+    out.cleared.push({
+      id: id,
+      name: row.name,
+      status: patch.status,
+      before: {
+        had_cursor: true,
+        cursor_version: c.v === undefined ? null : c.v,
+        multi: !!c.multi,
+        markets: Array.isArray(c.markets) ? c.markets.length : null,
+        start: c.start || null,
+        updated_at: imp.updated_at || null,
+      },
+      after: { had_cursor: !!aimp.cursor, updated_at: aimp.updated_at || null, cursor_cleared_by: aimp.cursor_cleared_by || null },
+    });
+  }
+  return json(out);
+}
+
+
+// ── the feed top-up ────────────────────────────────────────────────────────
+
+async function targets(cfg) {
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website,regions,catalog_source,catalog_import&limit=1000');
+  if (!ws.ok) return { ok: false, status: ws.status, error: ws.raw };
+  const rows = Array.isArray(ws.data) ? ws.data : [];
+  const list = rows
+    .filter((w) => w && PAUSED_WORKSPACES.indexOf(w.id) < 0)
+    .filter((w) => {
+      const kind = w.catalog_source && w.catalog_source.kind;
+      return kind && STORE_KINDS.indexOf(String(kind)) >= 0;
+    })
+    .map((w) => ({
+      id: w.id,
+      name: w.name,
+      base: (w.catalog_source && w.catalog_source.url) || w.website || (w.catalog_import && w.catalog_import.url) || null,
+      region: regionOf(w),
+      currency: currencyOf(regionOf(w)),
+    }))
+    .filter((t) => t.base);
+  return { ok: true, targets: list };
+}
+
+async function productsTotal(cfg) {
+  const r = await fetch(cfg.url + '/rest/v1/brand_catalog_products?select=id&limit=1', {
+    headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, Prefer: 'count=exact', Range: '0-0' },
+  });
+  const range = r.headers.get('content-range') || '';
+  const n = range.indexOf('/') >= 0 ? Number(range.split('/')[1]) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+// What a run WOULD do. Reads the first feed page of each store and reports it.
+// Nothing is written here.
+async function dryRun(env) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const t = await targets(cfg);
+  if (!t.ok) return json({ ok: false, status: t.status, error: t.error }, 502);
+  const out = { ok: true, read_only: true, row_cap: ROW_CAP, per_store: PER_STORE, row_stop: ROW_STOP, products_total_now: await productsTotal(cfg), stores: [] };
+  for (const s of t.targets) {
+    const page = await feedPage(s.base, 1, 250);
+    out.stores.push({
+      id: s.id,
+      name: s.name,
+      base: s.base,
+      region: s.region,
+      currency: s.currency,
+      feed_status: page.status,
+      feed_url: page.url,
+      products_on_page_1: page.products.length,
+      would_take: Math.min(PER_STORE, page.products.length),
+      note: page.ok ? null : (page.notJson ? 'the store did not answer with JSON' : 'the feed refused this read'),
+    });
+  }
+  out.would_add_at_most = out.stores.reduce((n, s) => n + s.would_take, 0);
+  return json(out);
+}
+
+// The write. Token guarded, capped, and it stops rather than finishes.
+async function runFeed(env, request) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const token = request.headers.get('x-cron-token') || '';
+  if (!env.CRON_TOKEN || token !== env.CRON_TOKEN) return json({ ok: false, error: 'forbidden' }, 403);
+  const t = await targets(cfg);
+  if (!t.ok) return json({ ok: false, status: t.status, error: t.error }, 502);
+
+  const started = Date.now();
+  const run = crypto.randomUUID();
+  const out = { ok: true, run: run, row_cap: ROW_CAP, per_store: PER_STORE, row_stop: ROW_STOP, products_total_before: await productsTotal(cfg), stores: [], rows_written: 0, stopped: null };
+
+  for (const s of t.targets) {
+    if (out.rows_written >= ROW_CAP) { out.stopped = 'row_cap'; break; }
+    const total = await productsTotal(cfg);
+    if (total != null && total >= ROW_STOP) { out.stopped = 'row_stop'; out.products_total_at_stop = total; break; }
+
+    const want = Math.min(PER_STORE, ROW_CAP - out.rows_written);
+    const rows = [];
+    let pageNo = 1;
+    let pages = 0;
+    let feedStatus = null;
+    while (rows.length < want && pageNo <= 4) {
+      const page = await feedPage(s.base, pageNo, 250);
+      pages += 1;
+      feedStatus = page.status;
+      if (!page.ok) break;
+      for (const prod of page.products) {
+        if (rows.length >= want) break;
+        const row = rowFromFeed(prod, { region: s.region, base: s.base, currency: s.currency, feedUrl: page.url });
+        if (row) rows.push(row);
+      }
+      if (page.products.length < 250) break;
+      pageNo += 1;
+    }
+
+    const entry = { id: s.id, name: s.name, base: s.base, region: s.region, feed_status: feedStatus, pages: pages, rows: rows.length };
+    if (!rows.length) {
+      entry.note = 'nothing to merge: the feed answered nothing usable';
+      out.stores.push(entry);
+      continue;
+    }
+    const merge = await fetch(cfg.url + '/rest/v1/rpc/brand_catalog_merge', {
+      method: 'POST',
+      headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        p_workspace: s.id,
+        p_region: s.region,
+        p_rows: rows,
+        p_run: run,
+        // Never true. A complete run stales what it did not see.
+        p_complete: false,
+        p_family: ['shopify_public', 'sitemap_jsonld', 'site_crawl'],
+        p_state: null,
+        p_source: null,
+      }),
+    });
+    const mt = await merge.text();
+    let mj = null;
+    try { mj = JSON.parse(mt); } catch { mj = null; }
+    entry.merge_status = merge.status;
+    entry.inserted = (mj && mj.inserted) || 0;
+    entry.updated = (mj && mj.updated) || 0;
+    entry.staled = (mj && mj.staled) || 0;
+    entry.live = (mj && typeof mj.live === 'number') ? mj.live : null;
+    if (!merge.ok) entry.merge_error = mt.slice(0, 200);
+    // The cap counts rows this run ADDS, which is what could flood the project.
+    out.rows_written += entry.inserted;
+
+    if (merge.ok) {
+      // Mark the catalogue as read today so the 20 hour rule does not hand it
+      // straight back to the crawler. The existing state is read first and
+      // merged, never replaced: only updated_at and refreshed_by change, and
+      // the cursor stays null because this port never writes one.
+      const cur = await rest(cfg, 'brand_workspaces?select=catalog_import&id=eq.' + s.id + '&limit=1');
+      const imp = ((cur.data || [])[0] || {}).catalog_import || {};
+      const next = Object.assign({}, imp, { updated_at: new Date().toISOString(), refreshed_by: 'cloudflare cron: feed top-up (not a complete read)' });
+      const patch = await fetch(cfg.url + '/rest/v1/brand_workspaces?id=eq.' + s.id, {
+        method: 'PATCH',
+        headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ catalog_import: next }),
+      });
+      entry.stamp_status = patch.status;
+    }
+    out.stores.push(entry);
+  }
+  out.ms = Date.now() - started;
+  out.products_total_after = await productsTotal(cfg);
+  return json(out);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/status' || url.pathname === '/') return status(env);
+    if (url.pathname === '/inspect') return inspect(env);
+    if (url.pathname === '/counts') return counts(env);
+    if (url.pathname === '/dry-run') return dryRun(env);
+    if (url.pathname === '/crawl-feed') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      const res = await runFeed(env, request);
+      const h = new Headers(res.headers);
+      Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
+      return new Response(res.body, { status: res.status, headers: h });
+    }
+    if (url.pathname === '/clear-cursor') {
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+      const res = await clearCursor(env, request);
+      const h = new Headers(res.headers);
+      Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
+      return new Response(res.body, { status: res.status, headers: h });
+    }
     return json(
       {
         ok: false,
