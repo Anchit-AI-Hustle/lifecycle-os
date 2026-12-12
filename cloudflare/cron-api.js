@@ -477,6 +477,16 @@ async function runFeed(env, authorized) {
   return json(out);
 }
 
+// Every operator route is behind this. These endpoints report workspace names,
+// ids, import times and connection counts, and the Worker holds a service_role
+// key, so none of it answers anonymously. The Cron Trigger does not come through
+// here: scheduled() calls the same function directly, so locking the HTTP
+// surface cannot stop the scheduled run.
+function authed(request, env) {
+  const token = request.headers.get('x-cron-token') || '';
+  return !!env.CRON_TOKEN && token === env.CRON_TOKEN;
+}
+
 export default {
   // The Cron Trigger path. Same function the manual run uses, so a scheduled run
   // and a manual run cannot drift apart.
@@ -485,7 +495,25 @@ export default {
   },
 
   async fetch(request, env) {
+    // Every answer leaves through here so CORS is on all of them: a 401 without
+    // it is readable and a 200 without it is a network error in the browser.
+    const res = await route(request, env);
+    const h = new Headers(res.headers);
+    Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
+    return new Response(res.body, { status: res.status, headers: h });
+  },
+};
+
+async function route(request, env) {
     const url = new URL(request.url);
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+    if (!authed(request, env)) {
+      // No route detail for an anonymous caller, not even which paths exist.
+      return new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
+        status: 401,
+        headers: Object.assign({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, CORS),
+      });
+    }
     if (url.pathname === '/status' || url.pathname === '/') return status(env);
     if (url.pathname === '/inspect') return inspect(env);
     if (url.pathname === '/counts') return counts(env);
@@ -493,16 +521,14 @@ export default {
     // Exercise the scheduled code path without waiting for the clock.
     if (url.pathname === '/run-scheduled') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-      const token = request.headers.get('x-cron-token') || '';
-      const res = await runFeed(env, !!env.CRON_TOKEN && token === env.CRON_TOKEN);
+      const res = await runFeed(env, true);
       const h = new Headers(res.headers);
       Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
       return new Response(res.body, { status: res.status, headers: h });
     }
     if (url.pathname === '/crawl-feed') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-      const token = request.headers.get('x-cron-token') || '';
-      const res = await runFeed(env, !!env.CRON_TOKEN && token === env.CRON_TOKEN);
+      const res = await runFeed(env, true);
       const h = new Headers(res.headers);
       Object.keys(CORS).forEach((k) => h.set(k, CORS[k]));
       return new Response(res.body, { status: res.status, headers: h });
@@ -522,5 +548,4 @@ export default {
       },
       501,
     );
-  },
-};
+}
