@@ -672,36 +672,103 @@ async function articlesRun(env, onlyBrand) {
 // A retrieval check for the first run: find what the assistant would find, and
 // answer from it. This is a demonstration of the stored rows, not the app's own
 // assistant route.
-async function articlesAsk(env, question) {
+// Question -> the article that answers it.
+//
+// The first version ORed four long words against the summary and took the three
+// newest hits, so "how much did India luxury car market grow in 2026" came back
+// with a cricket piece that merely contained the word "India". This version
+// keeps the question's meaningful words, drops stopwords and the words nearly
+// every row carries (publication names, workspace brand names), requires every
+// remaining word to be present, and ranks by how many of them a row covers. If
+// nothing covers them all it falls back to the best partial matches and says so
+// in the reply, so a weak hit is visible instead of looking like an answer.
+const ASK_STOPWORDS = ['the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'which', 'who', 'why', 'how', 'did', 'does', 'do', 'was', 'were', 'are', 'is', 'has', 'have', 'had', 'its', 'their', 'his', 'her', 'not', 'but', 'about', 'into', 'over', 'under', 'than', 'then', 'there', 'here', 'they', 'them', 'these', 'those', 'you', 'your', 'our', 'all', 'any', 'can', 'could', 'should', 'would', 'will', 'more', 'most', 'much', 'many', 'some', 'such', 'only', 'also', 'said', 'says', 'tell', 'show', 'give', 'please', 'according'];
+const ASK_NOISE = ['economic', 'times', 'indiatimes', 'economictimes', 'timesofindia', 'vahdam', 'lakme', 'parwah'];
+
+function askTerms(question) {
+  const raw = String(question || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/);
+  const seen = {};
+  const terms = [];
+  for (const w of raw) {
+    if (w.length < 3) continue;
+    if (ASK_STOPWORDS.indexOf(w) >= 0) continue;
+    if (ASK_NOISE.indexOf(w) >= 0) continue;
+    const base = w.replace(/s$/, '');
+    if (seen[base]) continue;
+    seen[base] = 1;
+    terms.push(w);
+  }
+  return terms.slice(0, 8);
+}
+
+// A light stem so "grow" meets "growth" and "prices" meets "price": a term
+// counts as present if the text carries it, its singular, or its first five
+// letters for longer words.
+function termHits(hay, term) {
+  const variants = [term];
+  if (term.length > 3 && term.endsWith('s')) variants.push(term.slice(0, -1));
+  if (term.length >= 6) variants.push(term.slice(0, 5));
+  let n = 0;
+  for (const v of variants) {
+    let at = hay.indexOf(v);
+    if (at < 0) continue;
+    while (at >= 0) { n += 1; at = hay.indexOf(v, at + v.length); }
+    break;
+  }
+  return n;
+}
+
+async function articlesAsk(env, question, wantLimit) {
   const cfg = envOf(env);
   if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
-  const term = String(question || '').trim();
-  if (!term) return json({ ok: false, error: 'give ?q=' }, 400);
-  const words = term.replace(/[^a-z0-9 ]/gi, ' ').split(/\s+/).filter((x) => x.length > 3).slice(0, 4);
-  if (!words.length) return json({ ok: false, error: 'no searchable words in q' }, 400);
-  const or = words.map((x) => 'summary.ilike.*' + encodeURIComponent(x) + '*').join(',');
-  const found = await rest(cfg, 'kb_knowledge?select=title,url,summary,key_points,workspace_id,added_at&status=eq.summarized&or=(' + or + ')&order=added_at.desc&limit=3');
+  const q = String(question || '').trim();
+  if (!q) return json({ ok: false, error: 'give ?q=' }, 400);
+  const terms = askTerms(q);
+  if (!terms.length) return json({ ok: false, error: 'no searchable words in q', dropped: q }, 400);
+  const limit = Math.max(1, Math.min(10, Number(wantLimit) || 5));
+  const found = await rest(cfg, 'kb_knowledge?select=title,url,summary,key_points,tags,workspace_id&status=eq.summarized&order=added_at.desc&limit=400');
   if (!found.ok) return json({ ok: false, status: found.status, error: found.raw }, 502);
-  const rows = Array.isArray(found.data) ? found.data : [];
-  const out = { ok: true, question: term, matched: rows.length, rows: rows.map((r) => ({ title: r.title, url: r.url, summary: r.summary })) };
-  const key = env.GEMINI_API_KEY;
-  if (rows.length && key) {
-    const context = rows.map((r, i) => `[${i + 1}] ${r.title || r.url}\n${r.summary}`).join('\n\n');
-    try {
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${key}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: 'Answer ONLY from the numbered notes. If they do not answer the question, say so. Two sentences at most.' }] },
-          contents: [{ role: 'user', parts: [{ text: `Question: ${term}\n\nNotes:\n${context}` }] }],
-          generationConfig: { temperature: 0.2, maxOutputTokens: 200 },
-        }),
-      });
-      const j = await resp.json();
-      const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
-      out.answer = parts.map((x) => x.text || '').join('').trim();
-    } catch (e) { out.answer_error = String((e && e.message) || e); }
+  const all = Array.isArray(found.data) ? found.data : [];
+
+  const scored = [];
+  for (const r of all) {
+    const title = String(r.title || '');
+    const body = title + ' ' + String(r.summary || '') + ' ' + (Array.isArray(r.key_points) ? r.key_points.join(' ') : '');
+    const hay = body.toLowerCase();
+    let covered = 0;
+    let score = 0;
+    const missing = [];
+    for (const t of terms) {
+      const inTitle = termHits(title.toLowerCase(), t);
+      const inBody = termHits(hay, t);
+      if (inBody > 0) { covered += 1; score += inBody + (inTitle * 3); } else { missing.push(t); }
+    }
+    if (covered > 0) scored.push({ row: r, covered: covered, score: score, missing: missing });
   }
+  scored.sort((a, b) => (b.covered - a.covered) || (b.score - a.score));
+
+  const strict = scored.filter((x) => x.covered === terms.length);
+  const useStrict = strict.length > 0;
+  const picked = (useStrict ? strict : scored).slice(0, limit);
+  const dropped = q.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter((w) => ASK_NOISE.indexOf(w) >= 0 || ASK_STOPWORDS.indexOf(w) >= 0);
+  const out = {
+    ok: true,
+    question: q,
+    terms: terms,
+    dropped_words: dropped,
+    mode: useStrict ? 'all_terms_present' : 'best_partial_match',
+    scanned: all.length,
+    matched: picked.length,
+    rows: picked.map((x) => ({
+      title: x.row.title,
+      url: x.row.url,
+      covers: x.covered + '/' + terms.length,
+      score: x.score,
+      missing: x.missing,
+      engine: (Array.isArray(x.row.tags) ? x.row.tags : []).filter((t) => /^engine:/.test(t)).join(',') || null,
+      summary: String(x.row.summary || '').slice(0, 400),
+    })),
+  };
   return json(out);
 }
 
@@ -925,7 +992,7 @@ async function route(request, env) {
     if (url.pathname === '/counts') return counts(env);
     if (url.pathname === '/dry-run') return dryRun(env);
     if (url.pathname === '/articles-dry-run') return articlesDryRun(env, url.searchParams.get('brand'));
-    if (url.pathname === '/articles-ask') return articlesAsk(env, url.searchParams.get('q'));
+    if (url.pathname === '/articles-ask') return articlesAsk(env, url.searchParams.get('q'), url.searchParams.get('limit'));
     if (url.pathname === '/kb-status') return kbStatus(env);
     if (url.pathname === '/kb-cleanup') return kbCleanup(env);
     if (url.pathname === '/ai-probe') return aiProbe(env, url);
