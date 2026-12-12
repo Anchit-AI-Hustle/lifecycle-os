@@ -30,7 +30,7 @@ const json = (body, status = 200) =>
   });
 
 // Free-tier models, tried in order. Both are on the Gemini free tier.
-const MODELS = ['gemini-2.0-flash', 'gemini-flash-latest'];
+const MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-flash-latest'];
 
 // On-platform free provider: Cloudflare Workers AI, through the AI binding. No
 // API key, no third-party account, and the free plan includes a daily Neuron
@@ -86,49 +86,56 @@ async function pollinations(systemPrompt, userMessage, { jsonMode = false, maxTo
 }
 
 async function gemini(env, systemPrompt, userMessage, { jsonMode = false, maxTokens = 4096 } = {}) {
-  let lastKeyless = null;
+  // Order of preference. Gemini on the free tier first because its writing is
+  // better and it is faster than the open models, then the on-platform Workers
+  // AI models, then the keyless third-party endpoint as a last resort.
+  const notes = [];
+  const key = env.GEMINI_API_KEY;
+  if (key) {
+    for (const model of MODELS) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+        const body = {
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+          generationConfig: {
+            temperature: 0.8,
+            maxOutputTokens: maxTokens,
+            // 2.5 models think before answering by default, which pushed a
+            // landing page past 70 s. This route is a single structured
+            // generation, so turn thinking off and let the prompt do the work.
+            thinkingConfig: { thinkingBudget: 0 },
+            ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+          },
+        };
+        const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        const text = await r.text();
+        if (!r.ok) { notes.push(`${model}: HTTP ${r.status} ${text.slice(0, 120)}`); continue; }
+        const data = JSON.parse(text);
+        const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+        const out = parts.map((p) => p.text || '').join('').trim();
+        if (out) return out;
+        notes.push(`${model}: empty completion`);
+      } catch (e) {
+        notes.push(`${model}: ${String((e && e.message) || e)}`);
+      }
+    }
+  } else {
+    notes.push('gemini: no GEMINI_API_KEY set');
+  }
   try {
     return await workersAI(env, systemPrompt, userMessage, { jsonMode, maxTokens });
   } catch (e) {
-    lastKeyless = e;
+    notes.push(String((e && e.message) || e));
   }
   try {
     return await pollinations(systemPrompt, userMessage, { jsonMode, maxTokens });
   } catch (e) {
-    lastKeyless = new Error(String(lastKeyless && lastKeyless.message) + ' | ' + String((e && e.message) || e));
+    notes.push(String((e && e.message) || e));
   }
-  const key = env.GEMINI_API_KEY;
-  if (!key) {
-    const err = new Error('No free provider answered and GEMINI_API_KEY is not set on this Worker. Providers said: ' + String(lastKeyless && lastKeyless.message || lastKeyless));
-    err.code = 'no_key';
-    throw err;
-  }
-  let lastError = null;
-  for (const model of MODELS) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-      const body = {
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-        generationConfig: {
-          temperature: 0.8,
-          maxOutputTokens: maxTokens,
-          ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-        },
-      };
-      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-      const text = await r.text();
-      if (!r.ok) { lastError = new Error(`${model}: HTTP ${r.status} ${text.slice(0, 200)}`); continue; }
-      const data = JSON.parse(text);
-      const parts = (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
-      const out = parts.map((p) => p.text || '').join('').trim();
-      if (!out) { lastError = new Error(`${model}: empty completion`); continue; }
-      return out;
-    } catch (e) {
-      lastError = e;
-    }
-  }
-  throw lastError || new Error('no provider answered');
+  const err = new Error('No free provider answered. ' + notes.join(' | '));
+  err.code = 'no_key';
+  throw err;
 }
 
 // The brand block. The old handler resolved this server-side from the brand
