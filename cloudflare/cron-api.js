@@ -35,6 +35,7 @@
 // them it says so and answers 503 rather than pretending there is nothing due.
 
 import { ROW_CAP, ROW_STOP, PER_STORE, rowFromFeed, feedPage, regionOf, currencyOf } from './crawl-feed.js';
+import { ARTICLES_PER_BRAND, ARTICLES_PER_RUN, FEEDS, canonicalUrl, urlHash, looksLikeArticle, discover, stripHtml, extractTitle, extractAuthor, fetchArticle, summarize } from './articles.js';
 
 const STORE_KINDS = ['shopify_public', 'site_crawl', 'storefront', 'site'];
 
@@ -48,6 +49,13 @@ const UNSUPPORTED = {
   'f926963c-eda9-4e38-b82e-2d4d44931fb3': { state: 'unsupported', reason: 'no public product feed: /products.json answers 404' }, // Parwah
   '8298f5f2-045f-4f30-89cc-4e5362f2a8d2': { state: 'blocked', reason: 'the store refuses the read: HTTP 403' }, // Nykaa
 };
+
+// Article targets are deliberately NOT filtered by the catalogue lists below.
+// PAUSED_WORKSPACES and UNSUPPORTED exist because of product floods; a
+// newspaper's product feed says nothing about whether its articles belong in the
+// knowledge base, and The Economic Times and The Times of India are exactly the
+// publications the requirement was about. So every workspace with a website is a
+// candidate here, and what its sitemap actually contains decides the rest.
 
 // Never crawled by the cron, whatever their cursor says. See the header.
 const PAUSED_WORKSPACES = [
@@ -487,6 +495,263 @@ function authed(request, env) {
   return !!env.CRON_TOKEN && token === env.CRON_TOKEN;
 }
 
+
+// ── articles: what would be ingested, without ingesting anything ────────────
+//
+// The knowledge-base side of the cron. Read-only: it discovers each brand's own
+// published URLs, drops what is already in kb_knowledge by url_hash, and reports
+// what is left. The summarise-and-store step is the repo's own ingest path and is
+// not ported yet.
+async function articlesDryRun(env, onlyBrand) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website,status&limit=1000');
+  if (!ws.ok) return json({ ok: false, status: ws.status, error: ws.raw }, 502);
+  let rows = (Array.isArray(ws.data) ? ws.data : []).filter((w) => w && w.website);
+  if (onlyBrand) rows = rows.filter((w) => w.id === onlyBrand);
+
+  const out = { ok: true, read_only: true, per_brand_cap: ARTICLES_PER_BRAND, per_run_cap: ARTICLES_PER_RUN, brands: [], would_ingest_total: 0 };
+  let budget = ARTICLES_PER_RUN;
+
+  for (const w of rows) {
+    const entry = { id: w.id, name: w.name, website: w.website };
+    const found = await discover(w.website, FEEDS[w.id]);
+    entry.sources_tried = found.tried.map((t) => t.source.replace(found.origin, '') + ' ' + (t.note || t.status));
+    const arts = found.urls.filter((u) => looksLikeArticle(u.url));
+    entry.urls_in_map = found.urls.length;
+    entry.article_like = arts.length;
+    if (!found.urls.length) {
+      entry.note = 'no sitemap and no feed: skipped, not scraped';
+      out.brands.push(entry);
+      continue;
+    }
+    if (!arts.length) {
+      entry.note = 'a map was found but nothing in it looks like an article';
+      out.brands.push(entry);
+      continue;
+    }
+    // Newest first when the map carries lastmod.
+    arts.sort((a, b) => String(b.lastmod || '').localeCompare(String(a.lastmod || '')));
+    const take = arts.slice(0, 60);
+    const hashes = [];
+    for (const a of take) hashes.push(await urlHash(a.url));
+    const q = hashes.map((h) => '"' + h + '"').join(',');
+    const known = await rest(cfg, 'kb_knowledge?select=url_hash&workspace_id=eq.' + w.id + '&url_hash=in.(' + q + ')&limit=100');
+    const knownSet = new Set((Array.isArray(known.data) ? known.data : []).map((r) => r.url_hash));
+    entry.already_in_kb = take.filter((a, i) => knownSet.has(hashes[i])).length;
+    const fresh = take.filter((a, i) => !knownSet.has(hashes[i]));
+    entry.new_found = fresh.length;
+    const would = Math.min(ARTICLES_PER_BRAND, fresh.length, budget);
+    entry.would_ingest = would;
+    entry.samples = fresh.slice(0, 3).map((a) => canonicalUrl(a.url) + (a.lastmod ? '  (' + a.lastmod + ')' : ''));
+    budget -= would;
+    out.would_ingest_total += would;
+    out.brands.push(entry);
+  }
+  return json(out);
+}
+
+
+// ── articles: the write ────────────────────────────────────────────────────
+async function articlesRun(env, onlyBrand) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website&limit=1000');
+  if (!ws.ok) return json({ ok: false, status: ws.status, error: ws.raw }, 502);
+  let rows = (Array.isArray(ws.data) ? ws.data : []).filter((w) => w && w.website);
+  if (onlyBrand) rows = rows.filter((w) => w.id === onlyBrand);
+
+  const out = {
+    ok: true,
+    only_brand: onlyBrand || null,
+    per_brand_cap: ARTICLES_PER_BRAND,
+    per_run_cap: ARTICLES_PER_RUN,
+    brands: [],
+    written_total: 0,
+  };
+  let budget = ARTICLES_PER_RUN;
+  const started = Date.now();
+
+  for (const w of rows) {
+    if (budget <= 0) { out.brands.push({ id: w.id, name: w.name, skipped: 'run cap reached' }); continue; }
+    const entry = { id: w.id, name: w.name, website: w.website, written: 0, failed: [], known: 0 };
+    const found = await discover(w.website, FEEDS[w.id]);
+    const arts = found.urls.filter((u) => looksLikeArticle(u.url));
+    if (!found.urls.length) { entry.state = 'no_sitemap_or_feed'; out.brands.push(entry); continue; }
+    if (!arts.length) { entry.state = 'product_sitemap_only'; out.brands.push(entry); continue; }
+    arts.sort((a, b) => String(b.lastmod || '').localeCompare(String(a.lastmod || '')));
+
+    const take = arts.slice(0, 40);
+    const hashes = [];
+    for (const a of take) hashes.push(await urlHash(a.url));
+    const q = hashes.map((h) => '"' + h + '"').join(',');
+    const known = await rest(cfg, 'kb_knowledge?select=url_hash&workspace_id=eq.' + w.id + '&url_hash=in.(' + q + ')&limit=100');
+    const knownSet = new Set((Array.isArray(known.data) ? known.data : []).map((r) => r.url_hash));
+    entry.known = take.filter((a, i) => knownSet.has(hashes[i])).length;
+
+    const fresh = take.map((a, i) => ({ a: a, h: hashes[i] })).filter((x) => !knownSet.has(x.h));
+    const want = Math.min(ARTICLES_PER_BRAND, budget, fresh.length);
+    entry.candidates = fresh.length;
+    entry.would_take = want;
+
+    for (const item of fresh.slice(0, want)) {
+      const url = canonicalUrl(item.a.url);
+      const page = await fetchArticle(url);
+      if (!page.ok || !page.html) { entry.failed.push({ url: url, why: 'fetch ' + page.status }); continue; }
+      const text = stripHtml(page.html);
+      const title = extractTitle(page.html);
+      const author = extractAuthor(page.html);
+      if (text.length < 200) { entry.failed.push({ url: url, why: 'too little readable text' }); continue; }
+
+      const headers = { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json' };
+      // Row first, in the repo's own shape, so a summary that fails leaves a
+      // queued row rather than nothing, exactly like a manual ingest.
+      const ins = await fetch(cfg.url + '/rest/v1/kb_knowledge?on_conflict=workspace_id,url_hash', {
+        method: 'POST',
+        headers: Object.assign({ Prefer: 'return=representation,resolution=merge-duplicates' }, headers),
+        body: JSON.stringify({
+          workspace_id: w.id,
+          url: url,
+          url_hash: item.h,
+          source_type: 'blog',
+          tags: [],
+          status: 'queued',
+          added_by: 'article watcher',
+          title: title || null,
+          author: author || null,
+        }),
+      });
+      const insText = await ins.text();
+      let row = null;
+      try { const j = JSON.parse(insText); row = Array.isArray(j) ? j[0] : j; } catch { row = null; }
+      if (!ins.ok || !row || !row.id) { entry.failed.push({ url: url, why: 'insert ' + ins.status + ' ' + insText.slice(0, 120) }); continue; }
+
+      const sum = await summarize(env, w.name, text, url);
+      if (sum.error) {
+        await fetch(cfg.url + '/rest/v1/kb_knowledge?id=eq.' + row.id, {
+          method: 'PATCH',
+          headers: Object.assign({ Prefer: 'return=minimal' }, headers),
+          body: JSON.stringify({ status: 'failed', summary: 'Summary failed: ' + sum.error, processed_at: new Date().toISOString() }),
+        });
+        entry.failed.push({ url: url, why: sum.error });
+        continue;
+      }
+      const patch = await fetch(cfg.url + '/rest/v1/kb_knowledge?id=eq.' + row.id, {
+        method: 'PATCH',
+        headers: Object.assign({ Prefer: 'return=minimal' }, headers),
+        body: JSON.stringify({
+          summary: sum.summary,
+          key_points: sum.key_points,
+          tags: sum.tags,
+          status: 'summarized',
+          processed_at: new Date().toISOString(),
+        }),
+      });
+      if (!patch.ok) { entry.failed.push({ url: url, why: 'update ' + patch.status }); continue; }
+      entry.written += 1;
+      budget -= 1;
+      if (!entry.sample) entry.sample = { url: url, title: title, summary: sum.summary, model: sum.model };
+    }
+    out.written_total += entry.written;
+    out.brands.push(entry);
+  }
+  out.ms = Date.now() - started;
+  return json(out);
+}
+
+// A retrieval check for the first run: find what the assistant would find, and
+// answer from it. This is a demonstration of the stored rows, not the app's own
+// assistant route.
+async function articlesAsk(env, question) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const term = String(question || '').trim();
+  if (!term) return json({ ok: false, error: 'give ?q=' }, 400);
+  const words = term.replace(/[^a-z0-9 ]/gi, ' ').split(/\s+/).filter((x) => x.length > 3).slice(0, 4);
+  if (!words.length) return json({ ok: false, error: 'no searchable words in q' }, 400);
+  const or = words.map((x) => 'summary.ilike.*' + encodeURIComponent(x) + '*').join(',');
+  const found = await rest(cfg, 'kb_knowledge?select=title,url,summary,key_points,workspace_id,added_at&status=eq.summarized&or=(' + or + ')&order=added_at.desc&limit=3');
+  if (!found.ok) return json({ ok: false, status: found.status, error: found.raw }, 502);
+  const rows = Array.isArray(found.data) ? found.data : [];
+  const out = { ok: true, question: term, matched: rows.length, rows: rows.map((r) => ({ title: r.title, url: r.url, summary: r.summary })) };
+  const key = env.GEMINI_API_KEY;
+  if (rows.length && key) {
+    const context = rows.map((r, i) => `[${i + 1}] ${r.title || r.url}\n${r.summary}`).join('\n\n');
+    try {
+      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${key}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: 'Answer ONLY from the numbered notes. If they do not answer the question, say so. Two sentences at most.' }] },
+          contents: [{ role: 'user', parts: [{ text: `Question: ${term}\n\nNotes:\n${context}` }] }],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 200 },
+        }),
+      });
+      const j = await resp.json();
+      const parts = (((j.candidates || [])[0] || {}).content || {}).parts || [];
+      out.answer = parts.map((x) => x.text || '').join('').trim();
+    } catch (e) { out.answer_error = String((e && e.message) || e); }
+  }
+  return json(out);
+}
+
+
+// Read-only: what the knowledge base holds now, by status, so a run can be
+// checked without opening the app.
+async function kbStatus(env) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const out = { ok: true, read_only: true, by_status: {}, by_workspace: {} };
+  for (const status of ['queued', 'summarized', 'failed', 'filtered']) {
+    const r = await rest(cfg, 'kb_knowledge?select=id&status=eq.' + status + '&limit=1');
+    const range = r.range || '';
+    const n = range.indexOf('/') >= 0 ? Number(range.split('/')[1]) : null;
+    out.by_status[status] = Number.isFinite(n) ? n : null;
+  }
+  const all = await rest(cfg, 'kb_knowledge?select=workspace_id,status,url,title,added_by&order=added_at.desc&limit=200');
+  const rows = Array.isArray(all.data) ? all.data : [];
+  rows.forEach((r) => {
+    const k = r.workspace_id || 'none';
+    out.by_workspace[k] = out.by_workspace[k] || { total: 0, summarized: 0, failed: 0, latest: null };
+    out.by_workspace[k].total += 1;
+    if (r.status === 'summarized') out.by_workspace[k].summarized += 1;
+    if (r.status === 'failed') out.by_workspace[k].failed += 1;
+    if (!out.by_workspace[k].latest) out.by_workspace[k].latest = { title: r.title, url: r.url, by: r.added_by };
+  });
+  out.recent = rows.slice(0, 8).map((r) => (r.status + ' | ' + (r.title || '(no title)') + ' | ' + r.url).slice(0, 140));
+  const done = await rest(cfg, 'kb_knowledge?select=title,url,summary,key_points,added_at&status=eq.summarized&order=added_at.desc&limit=10');
+  out.summarized_rows = (Array.isArray(done.data) ? done.data : []).map((r) => ({ title: r.title, url: r.url, summary: String(r.summary || '').slice(0, 220), key_points: r.key_points }));
+  const fails = await rest(cfg, 'kb_knowledge?select=summary,url&status=eq.failed&order=added_at.desc&limit=1');
+  out.last_failure = ((Array.isArray(fails.data) ? fails.data : [])[0] || {}).summary || null;
+  return json(out);
+}
+
+
+// Narrow, reversible cleanup: rows the article watcher itself created from a URL
+// shape the first heuristic wrongly accepted. They are marked filtered with the
+// reason, never deleted, and the assistant only reads status summarized.
+async function kbCleanup(env) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const rows = await rest(cfg, 'kb_knowledge?select=id,url,status&added_by=eq.article watcher&limit=200');
+  if (!rows.ok) return json({ ok: false, status: rows.status, error: rows.raw }, 502);
+  const junk = (Array.isArray(rows.data) ? rows.data : []).filter((r) => /\/pages?\//i.test(r.url || ''));
+  const out = { ok: true, found: junk.length, marked: [] };
+  for (const r of junk) {
+    const patch = await fetch(cfg.url + '/rest/v1/kb_knowledge?id=eq.' + r.id, {
+      method: 'PATCH',
+      headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        status: 'filtered',
+        summary: 'Not an article: a store CMS page (/pages/), picked up by a first version of the article rule that was too loose. Kept as filtered, not deleted.',
+        processed_at: new Date().toISOString(),
+      }),
+    });
+    out.marked.push({ id: r.id, url: r.url, status: patch.status });
+  }
+  return json(out);
+}
+
 export default {
   // The Cron Trigger path. Same function the manual run uses, so a scheduled run
   // and a manual run cannot drift apart.
@@ -518,6 +783,11 @@ async function route(request, env) {
     if (url.pathname === '/inspect') return inspect(env);
     if (url.pathname === '/counts') return counts(env);
     if (url.pathname === '/dry-run') return dryRun(env);
+    if (url.pathname === '/articles-dry-run') return articlesDryRun(env, url.searchParams.get('brand'));
+    if (url.pathname === '/articles-ask') return articlesAsk(env, url.searchParams.get('q'));
+    if (url.pathname === '/kb-status') return kbStatus(env);
+    if (url.pathname === '/kb-cleanup') return kbCleanup(env);
+    if (url.pathname === '/articles-run') return articlesRun(env, url.searchParams.get('brand'));
     // Exercise the scheduled code path without waiting for the clock.
     if (url.pathname === '/run-scheduled') {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
