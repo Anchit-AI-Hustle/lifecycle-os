@@ -214,7 +214,68 @@ export async function fetchArticle(url) {
   }
 }
 
-// One summary per article, on the free Gemini key the Worker already holds. A
+// Workers AI behind Gemini, on the same prompt and the same output shape, so a
+// provider's daily quota cannot leave a row failed. Gemini is tried first while
+// its quota lasts; the engine that answered is recorded on the row so the
+// difference in quality stays visible later.
+async function summarizeOnWorkersAI(env, brandName, text, url) {
+  if (!env || !env.AI) return { error: 'no AI binding on this Worker' };
+  const sys = [
+    `You are the knowledge curator for ${brandName}. You receive raw extracted text from a web page and distill it into a useful reference for the marketing team.`,
+    'Be specific. Reference numbers, brand names and frameworks if the page mentions them. Skip headers, ads and navigation.',
+    `Summarise only what the page says. Never add a fact about ${brandName} that the page does not contain.`,
+    'Answer with ONE JSON object and nothing else: {"summary": "60-120 words", "key_points": ["up to 5 short strings"], "tags": ["1-5 short lowercase tags"]}',
+  ].join('\n');
+  const user = 'URL: ' + url + '\n\nExtracted text:\n' + text.slice(0, 12000);
+  const notes = [];
+  for (const model of ['@cf/meta/llama-3.3-70b-instruct-fp8-fast']) {
+    try {
+      const res = await env.AI.run(model, {
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
+        max_tokens: 1100,
+        temperature: 0.3,
+      });
+      const out = res && (res.response !== undefined ? res.response : res.result);
+      if (!out) { notes.push(model + ' empty'); continue; }
+      let j = null;
+      if (typeof out === 'object') {
+        // When the prompt asks for JSON, Workers AI parses the model's answer and
+        // hands back the object. String() on it is '[object Object]', which is
+        // how this step was failing while the model was answering fine.
+        j = out;
+      } else {
+        const raw = String(out).trim();
+        if (!raw) { notes.push(model + ' empty'); continue; }
+        const start = raw.indexOf('{');
+        const end = raw.lastIndexOf('}');
+        try { j = JSON.parse(start >= 0 && end > start ? raw.slice(start, end + 1) : raw); } catch { j = null; }
+        if (!j || !j.summary) {
+          // Prose around the JSON, or a cut-off answer. A usable summary beats a
+          // failed row: keep the text, say so in the tags, leave key points empty.
+          const cleaned = raw.replace(/```(?:json)?/gi, '').trim();
+          if (cleaned.length < 80) { notes.push(model + ' unparsable and too short'); continue; }
+          return {
+            engine: 'workers-ai:' + model,
+            summary: cleaned.slice(0, 1600),
+            key_points: [],
+            tags: ['unparsed-json'],
+          };
+        }
+      }
+      if (!j || !j.summary) { notes.push(model + ' answered without a summary field'); continue; }
+      return {
+        engine: 'workers-ai:' + model,
+        summary: String(j.summary).slice(0, 2000),
+        key_points: Array.isArray(j.key_points) ? j.key_points.slice(0, 8).map(String) : [],
+        tags: Array.isArray(j.tags) ? j.tags.slice(0, 6).map((x) => String(x).toLowerCase()) : [],
+      };
+    } catch (e) { notes.push(model + ' threw ' + String((e && e.message) || e).slice(0, 80)); }
+  }
+  return { error: 'workers-ai refused: ' + notes.join(' | ').slice(0, 200) };
+}
+
+// One summary per article: Gemini first, Workers AI behind it. Gemini answers on
+// the free key while its quota lasts; the engine that answered is recorded. A
 // failure returns null and the caller records it; nothing is written half-done.
 export async function summarize(env, brandName, text, url) {
   const key = env.GEMINI_API_KEY;
@@ -252,6 +313,7 @@ export async function summarize(env, brandName, text, url) {
       try { j = JSON.parse(raw); } catch { j = null; }
       if (!j || !j.summary) continue;
       return {
+        engine: 'gemini:' + model,
         model: model,
         summary: String(j.summary).slice(0, 2000),
         key_points: Array.isArray(j.key_points) ? j.key_points.slice(0, 8).map(String) : [],
@@ -259,5 +321,12 @@ export async function summarize(env, brandName, text, url) {
       };
     } catch (e) { notes.push(model + ' threw ' + String((e && e.message) || e).slice(0, 80)); }
   }
-  return { error: 'every summary model refused: ' + notes.join(' | ').slice(0, 400) };
+  // Gemini is out of quota or its models are gone: hand the text to Workers AI
+  // rather than leaving the row failed.
+  const fallback = await summarizeOnWorkersAI(env, brandName, text, url);
+  if (!fallback.error) {
+    fallback.gemini_notes = notes.join(' | ').slice(0, 200);
+    return fallback;
+  }
+  return { error: 'every engine refused: gemini [' + notes.join(' | ').slice(0, 200) + '] workers-ai [' + fallback.error + ']' };
 }

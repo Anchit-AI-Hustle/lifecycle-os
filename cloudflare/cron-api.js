@@ -65,6 +65,11 @@ const PAUSED_WORKSPACES = [
 ];
 const REFRESH_AFTER_MS = 20 * 3600 * 1000;
 
+// The two Cron Triggers on this Worker, by their exact strings. scheduled()
+// dispatches on these so one trigger can never run the other's path.
+const CATALOGUE_CRON = '30 18 * * *';
+const ARTICLES_CRON = '0 1,3,5,7,9,11,13 * * *';
+
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body, null, 2), {
     status,
@@ -633,16 +638,19 @@ async function articlesRun(env, onlyBrand) {
           headers: Object.assign({ Prefer: 'return=minimal' }, headers),
           body: JSON.stringify({ status: 'failed', summary: 'Summary failed: ' + sum.error, processed_at: new Date().toISOString() }),
         });
-        entry.failed.push({ url: url, why: sum.error });
+        entry.failed.push({ url: url, why: String(sum.error).slice(0, 400) });
         continue;
       }
+      // The engine rides in the tags, so which provider wrote a summary stays
+      // visible in the row itself (kb_knowledge has no column for it).
+      const tagsWithEngine = (Array.isArray(sum.tags) ? sum.tags : []).filter((x) => !/^engine:/.test(x)).concat(['engine:' + (sum.engine || 'unknown')]).slice(0, 8);
       const patch = await fetch(cfg.url + '/rest/v1/kb_knowledge?id=eq.' + row.id, {
         method: 'PATCH',
         headers: Object.assign({ Prefer: 'return=minimal' }, headers),
         body: JSON.stringify({
           summary: sum.summary,
           key_points: sum.key_points,
-          tags: sum.tags,
+          tags: tagsWithEngine,
           status: 'summarized',
           processed_at: new Date().toISOString(),
         }),
@@ -650,7 +658,9 @@ async function articlesRun(env, onlyBrand) {
       if (!patch.ok) { entry.failed.push({ url: url, why: 'update ' + patch.status }); continue; }
       entry.written += 1;
       budget -= 1;
-      if (!entry.sample) entry.sample = { url: url, title: title, summary: sum.summary, model: sum.model };
+      entry.engines = entry.engines || {};
+      entry.engines[sum.engine || 'unknown'] = (entry.engines[sum.engine || 'unknown'] || 0) + 1;
+      if (!entry.sample) entry.sample = { url: url, title: title, summary: sum.summary, engine: sum.engine };
     }
     out.written_total += entry.written;
     out.brands.push(entry);
@@ -752,11 +762,142 @@ async function kbCleanup(env) {
   return json(out);
 }
 
+
+// Re-run the rows a quota wall left behind: fetch each failed or queued row's
+// URL again, summarise with the full chain, and patch the same row. Capped per
+// call, because the free plan allows 50 subrequests per invocation and one row
+// costs a fetch, up to four model tries and a patch.
+async function articlesRetry(env, limit) {
+  const cfg = envOf(env);
+  if (!cfg) return json({ ok: false, error: 'no_supabase' }, 503);
+  const cap = Math.max(1, Math.min(10, Number(limit) || 6));
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name&limit=1000');
+  const names = {};
+  (Array.isArray(ws.data) ? ws.data : []).forEach((w) => { names[w.id] = w.name; });
+  const rowsQ = await rest(cfg, 'kb_knowledge?select=id,workspace_id,url,title,status&status=in.(failed,queued)&order=added_at.asc&limit=' + cap);
+  if (!rowsQ.ok) return json({ ok: false, status: rowsQ.status, error: rowsQ.raw }, 502);
+  const rows = Array.isArray(rowsQ.data) ? rowsQ.data : [];
+  const headers = { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, 'content-type': 'application/json' };
+  const out = { ok: true, cap: cap, tried: rows.length, written: 0, still_failed: 0, engines: {}, per_brand: {}, results: [] };
+  const started = Date.now();
+  for (const r of rows) {
+    const brand = names[r.workspace_id] || '(unknown workspace)';
+    out.per_brand[brand] = out.per_brand[brand] || { summarized: 0, failed: 0 };
+    const url = r.url;
+    const page = await fetchArticle(url);
+    if (!page.ok || !page.html) {
+      out.still_failed += 1;
+      out.per_brand[brand].failed += 1;
+      out.results.push({ url: url, why: 'fetch ' + page.status });
+      continue;
+    }
+    const text = stripHtml(page.html);
+    if (text.length < 200) {
+      out.still_failed += 1;
+      out.per_brand[brand].failed += 1;
+      out.results.push({ url: url, why: 'too little readable text' });
+      continue;
+    }
+    const sum = await summarize(env, brand, text, url);
+    if (sum.error) {
+      await fetch(cfg.url + '/rest/v1/kb_knowledge?id=eq.' + r.id, {
+        method: 'PATCH',
+        headers: Object.assign({ Prefer: 'return=minimal' }, headers),
+        body: JSON.stringify({ status: 'failed', summary: 'Summary failed: ' + sum.error, processed_at: new Date().toISOString() }),
+      });
+      out.still_failed += 1;
+      out.per_brand[brand].failed += 1;
+      out.results.push({ url: url, why: String(sum.error).slice(0, 300) });
+      continue;
+    }
+    const tagsWithEngine = (Array.isArray(sum.tags) ? sum.tags : []).filter((x) => !/^engine:/.test(x)).concat(['engine:' + (sum.engine || 'unknown')]).slice(0, 8);
+    const patch = await fetch(cfg.url + '/rest/v1/kb_knowledge?id=eq.' + r.id, {
+      method: 'PATCH',
+      headers: Object.assign({ Prefer: 'return=minimal' }, headers),
+      body: JSON.stringify({ summary: sum.summary, key_points: sum.key_points, tags: tagsWithEngine, status: 'summarized', processed_at: new Date().toISOString() }),
+    });
+    if (!patch.ok) {
+      out.still_failed += 1;
+      out.per_brand[brand].failed += 1;
+      out.results.push({ url: url, why: 'update ' + patch.status });
+      continue;
+    }
+    out.written += 1;
+    out.per_brand[brand].summarized += 1;
+    out.engines[sum.engine || 'unknown'] = (out.engines[sum.engine || 'unknown'] || 0) + 1;
+    out.results.push({ url: url, engine: sum.engine, chars: sum.summary.length });
+  }
+  out.ms = Date.now() - started;
+  return json(out);
+}
+
+// Diagnostic for the Workers AI step: what the binding actually hands back.
+// The fallback reports 'unparsable and too short' and this says why.
+async function aiProbe(env, url) {
+  if (!env || !env.AI) return json({ ok: false, error: 'no AI binding' }, 503);
+  const model = url.searchParams.get('model') || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+  const prompt = url.searchParams.get('q') || 'Summarise in two sentences: Vahdam India sells single-origin teas direct to consumers and grew through marketplaces before building its own store.';
+  // pad= mirrors the real call's prompt length; json=1 mirrors its system prompt,
+  // so the probe reproduces the failure instead of a short happy path.
+  const pad = Number(url.searchParams.get('pad') || 0);
+  const wantJson = url.searchParams.get('json') === '1';
+  const body = pad > 0 ? (prompt + ' ').repeat(Math.ceil(pad / (prompt.length + 1))).slice(0, pad) : prompt;
+  const messages = wantJson
+    ? [
+        { role: 'system', content: 'You are the knowledge curator for Vahdam India. You receive raw extracted text from a web page and distill it into a useful reference for the marketing team.\nBe specific. Skip headers, ads and navigation.\nAnswer with ONE JSON object and nothing else: {"summary": "60-120 words", "key_points": ["up to 5 short strings"], "tags": ["1-5 short lowercase tags"]}' },
+        { role: 'user', content: body },
+      ]
+    : [{ role: 'user', content: body }];
+  try {
+    const res = await env.AI.run(model, { messages: messages, max_tokens: Number(url.searchParams.get('max') || 400), temperature: wantJson ? 0.3 : undefined });
+    const r = res && (res.response !== undefined ? res.response : res.result);
+    return json({
+      ok: true,
+      model: model,
+      pad: body.length,
+      usage: res && res.usage,
+      response_type: typeof r,
+      response_length: String(r === undefined ? '' : r).length,
+      head: String(r === undefined ? '' : JSON.stringify(r)).slice(0, 1200),
+    });
+  } catch (e) {
+    return json({ ok: false, model: model, error: String((e && e.message) || e) }, 502);
+  }
+}
+
+// Which brand this fire takes: the hour plus the day index, mod the brand count,
+// so every brand comes round and no fire repeats the previous hour's brand.
+async function scheduledArticleBrand(env) {
+  const cfg = envOf(env);
+  if (!cfg) return;
+  const ws = await rest(cfg, 'brand_workspaces?select=id,name,website&limit=1000');
+  if (!ws.ok) return;
+  const rows = (Array.isArray(ws.data) ? ws.data : []).filter((w) => w && w.website);
+  if (!rows.length) return;
+  const now = new Date();
+  const dayIndex = Math.floor(now.getTime() / 86400000);
+  const idx = ((dayIndex * 6) + now.getUTCHours()) % rows.length;
+  return articlesRun(env, rows[idx].id);
+}
+
 export default {
   // The Cron Trigger path. Same function the manual run uses, so a scheduled run
   // and a manual run cannot drift apart.
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runFeed(env, true));
+    // Two triggers share this Worker, so the cron string decides the path: the
+    // catalogue top-up keeps its 18:30 UTC slot, and the article watcher has its
+    // own staggered small-hours schedule. Without this dispatch either trigger
+    // would run whichever path happened to be hard-coded here.
+    //
+    // The article path is one brand per fire, rotating through the brand list,
+    // so it stays inside the free plan's 50 subrequests per invocation and the
+    // free Gemini quota is spent a few articles at a time.
+    const cron = String((event && event.cron) || '').trim();
+    if (cron === CATALOGUE_CRON) {
+      ctx.waitUntil(runFeed(env, true));
+      return;
+    }
+    ctx.waitUntil(scheduledArticleBrand(env));
   },
 
   async fetch(request, env) {
@@ -787,6 +928,8 @@ async function route(request, env) {
     if (url.pathname === '/articles-ask') return articlesAsk(env, url.searchParams.get('q'));
     if (url.pathname === '/kb-status') return kbStatus(env);
     if (url.pathname === '/kb-cleanup') return kbCleanup(env);
+    if (url.pathname === '/ai-probe') return aiProbe(env, url);
+    if (url.pathname === '/articles-retry') return articlesRetry(env, url.searchParams.get('limit'));
     if (url.pathname === '/articles-run') return articlesRun(env, url.searchParams.get('brand'));
     // Exercise the scheduled code path without waiting for the clock.
     if (url.pathname === '/run-scheduled') {
