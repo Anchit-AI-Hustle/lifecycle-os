@@ -87,7 +87,7 @@
     "googleapis": "^190.0.0",
     "imapflow": "^2.12.2",
     "mailparser": "^3.15.2",
-    "mediabunny": "1.66.4",
+    "mediabunny": "1.66.6",
     "pixelmatch": "^8.0.0",
     "playwright-core": "^1.63.0",
     "pngjs": "^7.0.0",
