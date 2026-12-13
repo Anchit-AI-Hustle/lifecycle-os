@@ -800,6 +800,9 @@ async function kbStatus(env) {
   out.summarized_rows = (Array.isArray(done.data) ? done.data : []).map((r) => ({ title: r.title, url: r.url, summary: String(r.summary || '').slice(0, 220), key_points: r.key_points }));
   const fails = await rest(cfg, 'kb_knowledge?select=summary,url&status=eq.failed&order=added_at.desc&limit=1');
   out.last_failure = ((Array.isArray(fails.data) ? fails.data : [])[0] || {}).summary || null;
+  // The queue half: what was enqueued, what the consumer did with it, and the
+  // last delivery error if there was one.
+  out.queue = await stateGet(env);
   return json(out);
 }
 
@@ -932,20 +935,90 @@ async function aiProbe(env, url) {
   }
 }
 
-// Which brand this fire takes: the hour plus the day index, mod the brand count,
-// so every brand comes round and no fire repeats the previous hour's brand.
-async function scheduledArticleBrand(env) {
+// Which brand a run takes: the hour plus the day index, mod the brand count, so
+// every brand comes round and no run repeats the previous one.
+async function pickArticleBrand(env) {
   const cfg = envOf(env);
-  if (!cfg) return;
+  if (!cfg) return null;
   const ws = await rest(cfg, 'brand_workspaces?select=id,name,website&limit=1000');
-  if (!ws.ok) return;
+  if (!ws.ok) return null;
   const rows = (Array.isArray(ws.data) ? ws.data : []).filter((w) => w && w.website);
-  if (!rows.length) return;
+  if (!rows.length) return null;
   const now = new Date();
   const dayIndex = Math.floor(now.getTime() / 86400000);
   const idx = ((dayIndex * 6) + now.getUTCHours()) % rows.length;
-  return articlesRun(env, rows[idx].id);
+  return rows[idx];
 }
+
+async function scheduledArticleBrand(env) {
+  const row = await pickArticleBrand(env);
+  if (!row) return;
+  return articlesRun(env, row.id);
+}
+
+// The queue half of the article watcher.
+//
+// The account's five cron triggers are all spoken for, and the 18:30 catalogue
+// run has 50 subrequests to spend on its own work, so the article refresh rides
+// behind a queue instead: the 18:30 trigger enqueues one bounded job and the
+// consumer below runs it in its own invocation, with its own subrequest
+// allowance and its own retry budget.
+async function enqueueArticleJob(env, brandId) {
+  if (!env || !env.ARTICLES_QUEUE) return { enqueued: false, reason: 'no queue binding' };
+  // No brand given: the rotation picks one, which is what the cron does. A brand
+  // id is for a deliberate re-run of one brand.
+  let row = null;
+  if (brandId) {
+    const cfg = envOf(env);
+    if (!cfg) return { enqueued: false, reason: 'no_supabase' };
+    const one = await rest(cfg, 'brand_workspaces?select=id,name,website&id=eq.' + encodeURIComponent(brandId) + '&limit=1');
+    row = (Array.isArray(one.data) ? one.data : [])[0] || null;
+  } else {
+    row = await pickArticleBrand(env);
+  }
+  if (!row) return { enqueued: false, reason: 'no brand with a website' };
+  const at = new Date().toISOString();
+  await env.ARTICLES_QUEUE.send({ kind: 'article_brand', brand_id: row.id, name: row.name, enqueued_at: at });
+  await statePut(env, { last_enqueued: { at: at, brand: row.name, brand_id: row.id } });
+  return { enqueued: true, brand: row.name, brand_id: row.id, at: at };
+}
+
+// What the queue did last, so /kb-status can say whether the watcher is alive.
+// KV, because kb_knowledge has no column for run state and a schema change on
+// his database is not mine to make.
+async function stateGet(env) {
+  if (!env || !env.ARTICLES_STATE) return null;
+  try {
+    const v = await env.ARTICLES_STATE.get('last');
+    return v ? JSON.parse(v) : null;
+  } catch (e) { return null; }
+}
+
+async function statePut(env, patch) {
+  if (!env || !env.ARTICLES_STATE) return;
+  try {
+    const cur = (await stateGet(env)) || {};
+    await env.ARTICLES_STATE.put('last', JSON.stringify(Object.assign(cur, patch)));
+  } catch (e) {}
+}
+
+// articlesRun answers with a Response; the consumer needs the numbers.
+async function articlesRunForBrand(env, brandId) {
+  const res = await articlesRun(env, brandId);
+  let body = {};
+  try { body = await res.json(); } catch (e) { body = {}; }
+  const b = (body.brands || [])[0] || {};
+  return {
+    ok: !!body.ok,
+    written: b.written || 0,
+    failed: b.failed || [],
+    engines: b.engines || {},
+    candidates: b.candidates || 0,
+    state: b.state || null,
+    ms: body.ms || null,
+  };
+}
+
 
 export default {
   // The Cron Trigger path. Same function the manual run uses, so a scheduled run
@@ -962,9 +1035,44 @@ export default {
     const cron = String((event && event.cron) || '').trim();
     if (cron === CATALOGUE_CRON) {
       ctx.waitUntil(runFeed(env, true));
+      // The article refresh rides behind the queue, not a sixth cron trigger:
+      // the account has five and all of them are in use.
+      ctx.waitUntil(enqueueArticleJob(env));
       return;
     }
     ctx.waitUntil(scheduledArticleBrand(env));
+  },
+
+  // The queue consumer: one brand per message, bounded by the same per-brand cap
+  // the manual run uses. A message that keeps failing is retried a few times and
+  // then dead-lettered by the queue's own settings, so a poison job cannot loop,
+  // and the last outcome stays readable in /kb-status either way.
+  async queue(batch, env) {
+    for (const msg of batch.messages) {
+      const job = (msg && msg.body) || {};
+      try {
+        if (job.kind !== 'article_brand' || !job.brand_id) { msg.ack(); continue; }
+        const out = await articlesRunForBrand(env, job.brand_id);
+        await statePut(env, {
+          last_consumer: {
+            at: new Date().toISOString(),
+            brand: job.name || job.brand_id,
+            brand_id: job.brand_id,
+            enqueued_at: job.enqueued_at || null,
+            written: out.written,
+            failed: out.failed.length,
+            engines: out.engines,
+            candidates: out.candidates,
+            ms: out.ms,
+            errors: out.failed.slice(0, 3).map((f) => String((f && f.why) || '').slice(0, 200)),
+          },
+        });
+        msg.ack();
+      } catch (e) {
+        await statePut(env, { last_error: { at: new Date().toISOString(), brand: job.name || null, message: String((e && e.message) || e).slice(0, 300) } });
+        msg.retry({ delaySeconds: 120 });
+      }
+    }
   },
 
   async fetch(request, env) {
@@ -997,6 +1105,7 @@ async function route(request, env) {
     if (url.pathname === '/kb-cleanup') return kbCleanup(env);
     if (url.pathname === '/ai-probe') return aiProbe(env, url);
     if (url.pathname === '/articles-retry') return articlesRetry(env, url.searchParams.get('limit'));
+    if (url.pathname === '/articles-enqueue') return json(await enqueueArticleJob(env, url.searchParams.get('brand')));
     if (url.pathname === '/articles-run') return articlesRun(env, url.searchParams.get('brand'));
     // Exercise the scheduled code path without waiting for the clock.
     if (url.pathname === '/run-scheduled') {
