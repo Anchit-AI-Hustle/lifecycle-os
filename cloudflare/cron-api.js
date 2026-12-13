@@ -70,6 +70,11 @@ const REFRESH_AFTER_MS = 20 * 3600 * 1000;
 const CATALOGUE_CRON = '30 18 * * *';
 const ARTICLES_CRON = '0 1,3,5,7,9,11,13 * * *';
 
+// Where a job goes after it has failed its retries. The consumer of this queue
+// records the dead message in KV and acknowledges it, so a permanently failing
+// job is inspectable in /kb-status instead of silently disappearing.
+const DLQ_NAME = 'lifecycle-articles-dlq';
+
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body, null, 2), {
     status,
@@ -986,6 +991,15 @@ async function enqueueArticleJob(env, brandId) {
 // What the queue did last, so /kb-status can say whether the watcher is alive.
 // KV, because kb_knowledge has no column for run state and a schema change on
 // his database is not mine to make.
+// Puts one message on the dead letter queue, so the dead-job path can be
+// checked without waiting for four real failures.
+async function dlqTest(env, note) {
+  if (!env || !env.ARTICLES_DLQ) return { sent: false, reason: 'no dlq binding' };
+  const body = { kind: 'dlq_check', note: note || 'manual dead-job check', injected_at: new Date().toISOString() };
+  await env.ARTICLES_DLQ.send(body);
+  return { sent: true, queue: DLQ_NAME, body: body };
+}
+
 async function stateGet(env) {
   if (!env || !env.ARTICLES_STATE) return null;
   try {
@@ -1050,6 +1064,16 @@ export default {
   async queue(batch, env) {
     for (const msg of batch.messages) {
       const job = (msg && msg.body) || {};
+      // A message that reaches the dead letter queue has already failed its
+      // retries. Keep the body and the attempt count where a person can see it.
+      if (batch.queue === DLQ_NAME) {
+        const cur = (await stateGet(env)) || {};
+        const dead = Array.isArray(cur.dead) ? cur.dead : [];
+        dead.unshift({ at: new Date().toISOString(), attempts: (msg && msg.attempts) || null, body: job });
+        await statePut(env, { dead: dead.slice(0, 10) });
+        msg.ack();
+        continue;
+      }
       try {
         if (job.kind !== 'article_brand' || !job.brand_id) { msg.ack(); continue; }
         const out = await articlesRunForBrand(env, job.brand_id);
@@ -1106,6 +1130,7 @@ async function route(request, env) {
     if (url.pathname === '/ai-probe') return aiProbe(env, url);
     if (url.pathname === '/articles-retry') return articlesRetry(env, url.searchParams.get('limit'));
     if (url.pathname === '/articles-enqueue') return json(await enqueueArticleJob(env, url.searchParams.get('brand')));
+    if (url.pathname === '/articles-dlq-test') return json(await dlqTest(env, url.searchParams.get('note')));
     if (url.pathname === '/articles-run') return articlesRun(env, url.searchParams.get('brand'));
     // Exercise the scheduled code path without waiting for the clock.
     if (url.pathname === '/run-scheduled') {
