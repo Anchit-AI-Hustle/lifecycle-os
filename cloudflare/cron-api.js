@@ -67,8 +67,9 @@ const REFRESH_AFTER_MS = 20 * 3600 * 1000;
 
 // The two Cron Triggers on this Worker, by their exact strings. scheduled()
 // dispatches on these so one trigger can never run the other's path.
-const CATALOGUE_CRON = '30 18 * * *';
-const ARTICLES_CRON = '0 1,3,5,7,9,11,13 * * *';
+const CENTRAL_CRON = '30 * * * *';
+const CATALOGUE_HOUR_UTC = 18;
+const ARTICLE_HOURS_UTC = [1, 3, 5, 7, 9, 11, 13];
 
 // Where a job goes after it has failed its retries. The consumer of this queue
 // records the dead message in KV and acknowledges it, so a permanently failing
@@ -1034,27 +1035,36 @@ async function articlesRunForBrand(env, brandId) {
 }
 
 
+
+async function runPersonalAgents(env) {
+  if (!env.PERSONAL_AGENTS) return { ok: false, error: 'missing_service_binding' };
+  try {
+    const response = await env.PERSONAL_AGENTS.fetch('https://personal-agents.internal/internal/run-due', { method: 'POST' });
+    const result = await response.json();
+    console.log('personal_agents_scheduler', JSON.stringify({ status: response.status, result }));
+    return { ok: response.ok, status: response.status, result };
+  } catch (error) {
+    console.error('personal_agents_scheduler_failed', String((error && error.message) || error));
+    return { ok: false, error: String((error && error.message) || error).slice(0, 240) };
+  }
+}
+
 export default {
   // The Cron Trigger path. Same function the manual run uses, so a scheduled run
   // and a manual run cannot drift apart.
   async scheduled(event, env, ctx) {
-    // Two triggers share this Worker, so the cron string decides the path: the
-    // catalogue top-up keeps its 18:30 UTC slot, and the article watcher has its
-    // own staggered small-hours schedule. Without this dispatch either trigger
-    // would run whichever path happened to be hard-coded here.
-    //
-    // The article path is one brand per fire, rotating through the brand list,
-    // so it stays inside the free plan's 50 subrequests per invocation and the
-    // free Gemini quota is spent a few articles at a time.
-    const cron = String((event && event.cron) || '').trim();
-    if (cron === CATALOGUE_CRON) {
+    // Reuse this existing hourly trigger for personal agents; do not consume a
+    // sixth account-level Cron slot or move the existing catalogue/article jobs.
+    // The trigger fires at minute 30 of every UTC hour.
+    const scheduledAt = new Date(Number((event && event.scheduledTime) || Date.now()));
+    const hour = scheduledAt.getUTCHours();
+    ctx.waitUntil(runPersonalAgents(env));
+    if (hour === CATALOGUE_HOUR_UTC) {
       ctx.waitUntil(runFeed(env, true));
-      // The article refresh rides behind the queue, not a sixth cron trigger:
-      // the account has five and all of them are in use.
       ctx.waitUntil(enqueueArticleJob(env));
       return;
     }
-    ctx.waitUntil(scheduledArticleBrand(env));
+    if (ARTICLE_HOURS_UTC.includes(hour)) ctx.waitUntil(scheduledArticleBrand(env));
   },
 
   // The queue consumer: one brand per message, bounded by the same per-brand cap
