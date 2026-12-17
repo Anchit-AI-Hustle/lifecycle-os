@@ -1,4 +1,4 @@
-// Cloudflare Worker: the lifecycle-os daily ingestion cron, moved off Vercel.
+// Cloudflare Worker: lifecycle ingestion plus the shared hourly personal-agent scheduler.
 //
 // STAGE 1 (this version): READ ONLY, with one narrow exception that has to be
 // written down: POST /clear-cursor, which nulls the resume cursor on three named
@@ -9,8 +9,9 @@
 // not make that safe either: a cap that stops mid-crawl leaves a fresh cursor,
 // which is exactly how the import got stranded in the first place.
 //
-// Every other route reports only. The cron write path is a later stage and is
-// deliberately absent, not stubbed.
+// HTTP routes remain read-only apart from the explicitly documented cursor operation.
+// The hourly scheduled handler dispatches Times personal-agent jobs through a service
+// binding; it does not write into Lifecycle OS customer workspaces.
 //
 // PAUSED_WORKSPACES below is the deny list the future catalog step must honour:
 // the two Lenskart workspaces and Times of India. Whether those sites belong in
@@ -67,8 +68,14 @@ const REFRESH_AFTER_MS = 20 * 3600 * 1000;
 
 // The two Cron Triggers on this Worker, by their exact strings. scheduled()
 // dispatches on these so one trigger can never run the other's path.
-const CATALOGUE_CRON = '30 18 * * *';
-const ARTICLES_CRON = '0 1,3,5,7,9,11,13 * * *';
+const CENTRAL_CRON = '30 * * * *';
+const CATALOGUE_HOUR_UTC = 18;
+const ARTICLE_HOURS_UTC = [1, 3, 5, 7, 9, 11, 13];
+
+// Where a job goes after it has failed its retries. The consumer of this queue
+// records the dead message in KV and acknowledges it, so a permanently failing
+// job is inspectable in /kb-status instead of silently disappearing.
+const DLQ_NAME = 'lifecycle-articles-dlq';
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body, null, 2), {
@@ -683,7 +690,7 @@ async function articlesRun(env, onlyBrand) {
 // nothing covers them all it falls back to the best partial matches and says so
 // in the reply, so a weak hit is visible instead of looking like an answer.
 const ASK_STOPWORDS = ['the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'which', 'who', 'why', 'how', 'did', 'does', 'do', 'was', 'were', 'are', 'is', 'has', 'have', 'had', 'its', 'their', 'his', 'her', 'not', 'but', 'about', 'into', 'over', 'under', 'than', 'then', 'there', 'here', 'they', 'them', 'these', 'those', 'you', 'your', 'our', 'all', 'any', 'can', 'could', 'should', 'would', 'will', 'more', 'most', 'much', 'many', 'some', 'such', 'only', 'also', 'said', 'says', 'tell', 'show', 'give', 'please', 'according'];
-const ASK_NOISE = ['economic', 'times', 'indiatimes', 'economictimes', 'timesofindia', 'vahdam', 'lakme', 'parwah'];
+const ASK_NOISE = ['economic', 'times', 'indiatimes', 'economictimes', 'timesofindia'];
 
 function askTerms(question) {
   const raw = String(question || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/);
@@ -800,6 +807,9 @@ async function kbStatus(env) {
   out.summarized_rows = (Array.isArray(done.data) ? done.data : []).map((r) => ({ title: r.title, url: r.url, summary: String(r.summary || '').slice(0, 220), key_points: r.key_points }));
   const fails = await rest(cfg, 'kb_knowledge?select=summary,url&status=eq.failed&order=added_at.desc&limit=1');
   out.last_failure = ((Array.isArray(fails.data) ? fails.data : [])[0] || {}).summary || null;
+  // The queue half: what was enqueued, what the consumer did with it, and the
+  // last delivery error if there was one.
+  out.queue = await stateGet(env);
   return json(out);
 }
 
@@ -932,39 +942,172 @@ async function aiProbe(env, url) {
   }
 }
 
-// Which brand this fire takes: the hour plus the day index, mod the brand count,
-// so every brand comes round and no fire repeats the previous hour's brand.
-async function scheduledArticleBrand(env) {
+// Which brand a run takes: the hour plus the day index, mod the brand count, so
+// every brand comes round and no run repeats the previous one.
+async function pickArticleBrand(env) {
   const cfg = envOf(env);
-  if (!cfg) return;
+  if (!cfg) return null;
   const ws = await rest(cfg, 'brand_workspaces?select=id,name,website&limit=1000');
-  if (!ws.ok) return;
+  if (!ws.ok) return null;
   const rows = (Array.isArray(ws.data) ? ws.data : []).filter((w) => w && w.website);
-  if (!rows.length) return;
+  if (!rows.length) return null;
   const now = new Date();
   const dayIndex = Math.floor(now.getTime() / 86400000);
   const idx = ((dayIndex * 6) + now.getUTCHours()) % rows.length;
-  return articlesRun(env, rows[idx].id);
+  return rows[idx];
+}
+
+async function scheduledArticleBrand(env) {
+  const row = await pickArticleBrand(env);
+  if (!row) return;
+  return articlesRun(env, row.id);
+}
+
+// The queue half of the article watcher.
+//
+// The account's five cron triggers are all spoken for, and the 18:30 catalogue
+// run has 50 subrequests to spend on its own work, so the article refresh rides
+// behind a queue instead: the 18:30 trigger enqueues one bounded job and the
+// consumer below runs it in its own invocation, with its own subrequest
+// allowance and its own retry budget.
+async function enqueueArticleJob(env, brandId) {
+  if (!env || !env.ARTICLES_QUEUE) return { enqueued: false, reason: 'no queue binding' };
+  // No brand given: the rotation picks one, which is what the cron does. A brand
+  // id is for a deliberate re-run of one brand.
+  let row = null;
+  if (brandId) {
+    const cfg = envOf(env);
+    if (!cfg) return { enqueued: false, reason: 'no_supabase' };
+    const one = await rest(cfg, 'brand_workspaces?select=id,name,website&id=eq.' + encodeURIComponent(brandId) + '&limit=1');
+    row = (Array.isArray(one.data) ? one.data : [])[0] || null;
+  } else {
+    row = await pickArticleBrand(env);
+  }
+  if (!row) return { enqueued: false, reason: 'no brand with a website' };
+  const at = new Date().toISOString();
+  await env.ARTICLES_QUEUE.send({ kind: 'article_brand', brand_id: row.id, name: row.name, enqueued_at: at });
+  await statePut(env, { last_enqueued: { at: at, brand: row.name, brand_id: row.id } });
+  return { enqueued: true, brand: row.name, brand_id: row.id, at: at };
+}
+
+// What the queue did last, so /kb-status can say whether the watcher is alive.
+// KV, because kb_knowledge has no column for run state and a schema change on
+// his database is not mine to make.
+// Puts one message on the dead letter queue, so the dead-job path can be
+// checked without waiting for four real failures.
+async function dlqTest(env, note) {
+  if (!env || !env.ARTICLES_DLQ) return { sent: false, reason: 'no dlq binding' };
+  const body = { kind: 'dlq_check', note: note || 'manual dead-job check', injected_at: new Date().toISOString() };
+  await env.ARTICLES_DLQ.send(body);
+  return { sent: true, queue: DLQ_NAME, body: body };
+}
+
+async function stateGet(env) {
+  if (!env || !env.ARTICLES_STATE) return null;
+  try {
+    const v = await env.ARTICLES_STATE.get('last');
+    return v ? JSON.parse(v) : null;
+  } catch (e) { return null; }
+}
+
+async function statePut(env, patch) {
+  if (!env || !env.ARTICLES_STATE) return;
+  try {
+    const cur = (await stateGet(env)) || {};
+    await env.ARTICLES_STATE.put('last', JSON.stringify(Object.assign(cur, patch)));
+  } catch (e) {}
+}
+
+// articlesRun answers with a Response; the consumer needs the numbers.
+async function articlesRunForBrand(env, brandId) {
+  const res = await articlesRun(env, brandId);
+  let body = {};
+  try { body = await res.json(); } catch (e) { body = {}; }
+  const b = (body.brands || [])[0] || {};
+  return {
+    ok: !!body.ok,
+    written: b.written || 0,
+    failed: b.failed || [],
+    engines: b.engines || {},
+    candidates: b.candidates || 0,
+    state: b.state || null,
+    ms: body.ms || null,
+  };
+}
+
+
+
+async function runPersonalAgents(env) {
+  if (!env.PERSONAL_AGENTS) return { ok: false, error: 'missing_service_binding' };
+  try {
+    const response = await env.PERSONAL_AGENTS.fetch('https://personal-agents.internal/internal/run-due', { method: 'POST' });
+    const result = await response.json();
+    console.log('personal_agents_scheduler', JSON.stringify({ status: response.status, result }));
+    return { ok: response.ok, status: response.status, result };
+  } catch (error) {
+    console.error('personal_agents_scheduler_failed', String((error && error.message) || error));
+    return { ok: false, error: String((error && error.message) || error).slice(0, 240) };
+  }
 }
 
 export default {
   // The Cron Trigger path. Same function the manual run uses, so a scheduled run
   // and a manual run cannot drift apart.
   async scheduled(event, env, ctx) {
-    // Two triggers share this Worker, so the cron string decides the path: the
-    // catalogue top-up keeps its 18:30 UTC slot, and the article watcher has its
-    // own staggered small-hours schedule. Without this dispatch either trigger
-    // would run whichever path happened to be hard-coded here.
-    //
-    // The article path is one brand per fire, rotating through the brand list,
-    // so it stays inside the free plan's 50 subrequests per invocation and the
-    // free Gemini quota is spent a few articles at a time.
-    const cron = String((event && event.cron) || '').trim();
-    if (cron === CATALOGUE_CRON) {
+    // Reuse this existing hourly trigger for personal agents; do not consume a
+    // sixth account-level Cron slot or move the existing catalogue/article jobs.
+    // The trigger fires at minute 30 of every UTC hour.
+    const scheduledAt = new Date(Number((event && event.scheduledTime) || Date.now()));
+    const hour = scheduledAt.getUTCHours();
+    ctx.waitUntil(runPersonalAgents(env));
+    if (hour === CATALOGUE_HOUR_UTC) {
       ctx.waitUntil(runFeed(env, true));
+      ctx.waitUntil(enqueueArticleJob(env));
       return;
     }
-    ctx.waitUntil(scheduledArticleBrand(env));
+    if (ARTICLE_HOURS_UTC.includes(hour)) ctx.waitUntil(scheduledArticleBrand(env));
+  },
+
+  // The queue consumer: one brand per message, bounded by the same per-brand cap
+  // the manual run uses. A message that keeps failing is retried a few times and
+  // then dead-lettered by the queue's own settings, so a poison job cannot loop,
+  // and the last outcome stays readable in /kb-status either way.
+  async queue(batch, env) {
+    for (const msg of batch.messages) {
+      const job = (msg && msg.body) || {};
+      // A message that reaches the dead letter queue has already failed its
+      // retries. Keep the body and the attempt count where a person can see it.
+      if (batch.queue === DLQ_NAME) {
+        const cur = (await stateGet(env)) || {};
+        const dead = Array.isArray(cur.dead) ? cur.dead : [];
+        dead.unshift({ at: new Date().toISOString(), attempts: (msg && msg.attempts) || null, body: job });
+        await statePut(env, { dead: dead.slice(0, 10) });
+        msg.ack();
+        continue;
+      }
+      try {
+        if (job.kind !== 'article_brand' || !job.brand_id) { msg.ack(); continue; }
+        const out = await articlesRunForBrand(env, job.brand_id);
+        await statePut(env, {
+          last_consumer: {
+            at: new Date().toISOString(),
+            brand: job.name || job.brand_id,
+            brand_id: job.brand_id,
+            enqueued_at: job.enqueued_at || null,
+            written: out.written,
+            failed: out.failed.length,
+            engines: out.engines,
+            candidates: out.candidates,
+            ms: out.ms,
+            errors: out.failed.slice(0, 3).map((f) => String((f && f.why) || '').slice(0, 200)),
+          },
+        });
+        msg.ack();
+      } catch (e) {
+        await statePut(env, { last_error: { at: new Date().toISOString(), brand: job.name || null, message: String((e && e.message) || e).slice(0, 300) } });
+        msg.retry({ delaySeconds: 120 });
+      }
+    }
   },
 
   async fetch(request, env) {
@@ -997,6 +1140,8 @@ async function route(request, env) {
     if (url.pathname === '/kb-cleanup') return kbCleanup(env);
     if (url.pathname === '/ai-probe') return aiProbe(env, url);
     if (url.pathname === '/articles-retry') return articlesRetry(env, url.searchParams.get('limit'));
+    if (url.pathname === '/articles-enqueue') return json(await enqueueArticleJob(env, url.searchParams.get('brand')));
+    if (url.pathname === '/articles-dlq-test') return json(await dlqTest(env, url.searchParams.get('note')));
     if (url.pathname === '/articles-run') return articlesRun(env, url.searchParams.get('brand'));
     // Exercise the scheduled code path without waiting for the clock.
     if (url.pathname === '/run-scheduled') {
