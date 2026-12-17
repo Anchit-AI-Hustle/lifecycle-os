@@ -1,4 +1,4 @@
-// Cloudflare Worker: the lifecycle-os daily ingestion cron, moved off Vercel.
+// Cloudflare Worker: lifecycle ingestion plus the shared hourly personal-agent scheduler.
 //
 // STAGE 1 (this version): READ ONLY, with one narrow exception that has to be
 // written down: POST /clear-cursor, which nulls the resume cursor on three named
@@ -9,8 +9,9 @@
 // not make that safe either: a cap that stops mid-crawl leaves a fresh cursor,
 // which is exactly how the import got stranded in the first place.
 //
-// Every other route reports only. The cron write path is a later stage and is
-// deliberately absent, not stubbed.
+// HTTP routes remain read-only apart from the explicitly documented cursor operation.
+// The hourly scheduled handler dispatches Times personal-agent jobs through a service
+// binding; it does not write into Lifecycle OS customer workspaces.
 //
 // PAUSED_WORKSPACES below is the deny list the future catalog step must honour:
 // the two Lenskart workspaces and Times of India. Whether those sites belong in
