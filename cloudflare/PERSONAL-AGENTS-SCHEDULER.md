@@ -16,4 +16,4 @@ The service binding must be retained in future deployments:
 { "type": "service", "name": "PERSONAL_AGENTS", "service": "times-personal-assistants" }
 ```
 
-The hourly schedule is intentionally coarse. A user's briefing can be delivered on the next :30 UTC run, so delivery may be up to 30 minutes after the requested local time.
+The hourly schedule is intentionally coarse. A user's briefing can be delivered on the next :30 UTC run, so delivery may be up to 59 minutes after the requested local time.
