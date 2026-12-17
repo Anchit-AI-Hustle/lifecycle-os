@@ -913,7 +913,7 @@ async function articlesRetry(env, limit) {
 async function aiProbe(env, url) {
   if (!env || !env.AI) return json({ ok: false, error: 'no AI binding' }, 503);
   const model = url.searchParams.get('model') || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
-  const prompt = url.searchParams.get('q') || 'Summarise in two sentences: Vahdam India sells single-origin teas direct to consumers and grew through marketplaces before building its own store.';
+  const prompt = url.searchParams.get('q') || 'Summarise in two sentences: A consumer brand sells a focused product range through online marketplaces and its own direct-to-consumer store.';
   // pad= mirrors the real call's prompt length; json=1 mirrors its system prompt,
   // so the probe reproduces the failure instead of a short happy path.
   const pad = Number(url.searchParams.get('pad') || 0);
@@ -921,7 +921,7 @@ async function aiProbe(env, url) {
   const body = pad > 0 ? (prompt + ' ').repeat(Math.ceil(pad / (prompt.length + 1))).slice(0, pad) : prompt;
   const messages = wantJson
     ? [
-        { role: 'system', content: 'You are the knowledge curator for Vahdam India. You receive raw extracted text from a web page and distill it into a useful reference for the marketing team.\nBe specific. Skip headers, ads and navigation.\nAnswer with ONE JSON object and nothing else: {"summary": "60-120 words", "key_points": ["up to 5 short strings"], "tags": ["1-5 short lowercase tags"]}' },
+        { role: 'system', content: 'You are the knowledge curator for this business. You receive raw extracted text from a web page and distill it into a useful reference for the marketing team.\nBe specific. Skip headers, ads and navigation.\nAnswer with ONE JSON object and nothing else: {"summary": "60-120 words", "key_points": ["up to 5 short strings"], "tags": ["1-5 short lowercase tags"]}' },
         { role: 'user', content: body },
       ]
     : [{ role: 'user', content: body }];
