@@ -690,7 +690,7 @@ async function articlesRun(env, onlyBrand) {
 // nothing covers them all it falls back to the best partial matches and says so
 // in the reply, so a weak hit is visible instead of looking like an answer.
 const ASK_STOPWORDS = ['the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'when', 'which', 'who', 'why', 'how', 'did', 'does', 'do', 'was', 'were', 'are', 'is', 'has', 'have', 'had', 'its', 'their', 'his', 'her', 'not', 'but', 'about', 'into', 'over', 'under', 'than', 'then', 'there', 'here', 'they', 'them', 'these', 'those', 'you', 'your', 'our', 'all', 'any', 'can', 'could', 'should', 'would', 'will', 'more', 'most', 'much', 'many', 'some', 'such', 'only', 'also', 'said', 'says', 'tell', 'show', 'give', 'please', 'according'];
-const ASK_NOISE = ['economic', 'times', 'indiatimes', 'economictimes', 'timesofindia', 'vahdam', 'lakme', 'parwah'];
+const ASK_NOISE = ['economic', 'times', 'indiatimes', 'economictimes', 'timesofindia'];
 
 function askTerms(question) {
   const raw = String(question || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/);

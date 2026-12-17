@@ -1,8 +1,8 @@
 // Cloudflare Worker: the lifecycle-os API that used to live in Vercel functions.
 //
 // Deployed as the Worker `lifecycle-os-api`, bound to the zone route
-// `lifecycle-os.anchit-tandon.com/api/*` (and, later, proxied for
-// vahdam-lifecycle-os so there is one implementation to fix).
+// `lifecycle-os.anchit-tandon.com/api/*`. Any other deployment must use its
+// own separately configured Worker route and environment.
 //
 // Only the routes the pages actually call are ported. Everything else answers
 // 501 with a clear message instead of half-working:
