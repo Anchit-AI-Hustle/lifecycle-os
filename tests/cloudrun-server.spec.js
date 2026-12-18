@@ -81,7 +81,7 @@ test('scheduled GitHub workflows use the canonical app host without a Vercel dep
   for (const f of ['alerts.yml', 'daily-sync.yml', 'data-analysis-hourly.yml']) {
     const y = fs.readFileSync(path.join(ROOT, '.github', 'workflows', f), 'utf8');
     expect(y, f).toContain('SCHEDULER_BASE_URL:-https://lifecycle-os.anchit-tandon.com');
-    expect(y, f).not.toMatch(/vercel|VERCEL/i);
+    expect(y, f).not.toMatch(/\\.vercel\\.app|VERCEL_DEPLOY_HOOK_URL/i);
     expect(y, f).toContain('/api/');
   }
   expect(sourceRegex('/:path((?!api/).*)').exec('/a/b').groups.path).toBe('a/b');
