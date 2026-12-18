@@ -2396,6 +2396,41 @@ function platformCdnOf(url) {
   return '';
 }
 
+/**
+ * Brand-owned sibling asset CDN (e.g. assets.toiimg.com for timesofindia.indiatimes.com,
+ * assets.myntassets.com for myntra.com, images-static.naikaa.com for nykaa.com).
+ * Never admits private hosts, test TLDs (.example/.test/.localhost), or unrelated
+ * third-party hosts like cdn.evil.example.
+ */
+const SIBLING_ASSET_CDN_MAP = {
+  'indiatimes.com': ['toiimg.com', 'etimg.com', 'indiatimes.com'],
+  'nykaa.com': ['naikaa.com', 'nykaa.com'],
+  'myntra.com': ['myntassets.com'],
+  'flipkart.com': ['flixcart.com'],
+  'zomato.com': ['zmtcdn.com'],
+};
+function siblingAssetCdnOf(url, startHost) {
+  const host = hostOf(url);
+  if (!host || !/^https:\/\//i.test(String(url || ''))) return '';
+  if (/\.(example|test|invalid|localhost)$/i.test(host)) return '';
+  if (/^(localhost|\d+\.\d+\.\d+\.\d+)$/i.test(host)) return '';
+  const parts = host.split('.');
+  const baseDomain = parts.length >= 2 ? parts.slice(-2).join('.') : host;
+  const startParts = String(startHost || '').toLowerCase().split('.');
+  const startBase = startParts.length >= 2 ? startParts.slice(-2).join('.') : String(startHost || '').toLowerCase();
+  const mapped = SIBLING_ASSET_CDN_MAP[startBase];
+  if (mapped && mapped.includes(baseDomain)) return 'brand-asset-cdn';
+  // Same-brand asset subdomain (e.g. assets.myntassets.com for myntra.com)
+  if (/^(assets|static|static-assets|media|img|images)[\w-]*\./i.test(host)) {
+    const startStem = (startParts[0] === 'www' ? startParts[1] : startParts[0]) || '';
+    const assetStem = parts.length >= 2 ? parts[parts.length - 2] : '';
+    if (startStem.length >= 4 && assetStem.length >= 4 && assetStem.startsWith(startStem.slice(0, 4))) {
+      return 'brand-asset-cdn';
+    }
+  }
+  return '';
+}
+
 async function defaultAssetFetch(url, timeoutMs, ua) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -2619,14 +2654,14 @@ async function extractBrand(startUrl, opts) {
     // The brand's declared asset hosts are already in `hosts`.
     let offOrigin = null;
     if (!siteCrawl.inScope(item.url, hosts)) {
-      const platform = platformCdnOf(item.url);
+      const platform = platformCdnOf(item.url) || siblingAssetCdnOf(item.url, hostOf(homeUrl));
       if (!platform) { notes.push(`skipped (off-origin asset): ${item.url}`); continue; }
       offOrigin = { off_origin: true, host: hostOf(item.url), platform };
     }
     let r = await rawFetch(item.url, o.perRequestMs);
     if (r && !r.ok && r.redirect) {
       const hop = absolute(r.redirect, item.url);
-      const hopPlatform = hop ? platformCdnOf(hop) : '';
+      const hopPlatform = hop ? (platformCdnOf(hop) || siblingAssetCdnOf(hop, hostOf(homeUrl))) : '';
       if (hop && !seenAsset.has(hop) && (siteCrawl.inScope(hop, hosts) || hopPlatform)) {
         seenAsset.add(hop);
         r = await rawFetch(hop, o.perRequestMs);
