@@ -1,14 +1,15 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Privacy Policy - Lifecycle OS</title>
 <link rel="canonical" href="https://lifecycle-os.anchit-tandon.com/privacy">
+<meta property="og:url" content="https://lifecycle-os.anchit-tandon.com/privacy">
 <meta name="description" content="How Lifecycle OS handles your data: what is stored, where, why, and the choices you have.">
 <link rel="icon" href="/assets/lifecycle-os-mark.svg" type="image/svg+xml">
 <link rel="icon" href="/assets/lifecycle-os-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/assets/lifecycle-os-180.png">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta property="og:site_name" content="Lifecycle OS">
-<meta property="og:image" content="/assets/lifecycle-os-og.png">
+<meta property="og:image" content="https://lifecycle-os.anchit-tandon.com/assets/lifecycle-os-og.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="/assets/lifecycle-os-og.png">
+<meta name="twitter:image" content="https://lifecycle-os.anchit-tandon.com/assets/lifecycle-os-og.png">
 <script src="/brand-context.js?early=1"></script>
 <script src="/auth.js?v=20261005" defer></script>
 <style>
@@ -26,9 +27,9 @@
 </head>
 <body>
 <h1>Privacy Policy</h1>
-<p><em>Lifecycle OS. Effective 10 October 2026. Operated by Anchit's AI Hustle.</em></p>
+<p><em>Lifecycle OS. Effective 10 October 2026 (updated 18 December 2026). Operated by Anchit's AI Hustle.</em></p>
 
-<p>Lifecycle OS ("the App") is a retention and lifecycle-marketing workspace. This workspace is operated by <b data-brand-entity>the workspace owner</b> and is used to analyse that organisation's own customer data, plan marketing campaigns, and generate email, ad and landing-page content. It is not a consumer product; access is restricted to people that organisation has authorised.</p>
+<p>Lifecycle OS ("the App") is a retention and lifecycle-marketing workspace developed and operated by <strong>Anchit's AI Hustle (Anchit Tandon)</strong> at <a href="https://lifecycle-os.anchit-tandon.com/">https://lifecycle-os.anchit-tandon.com/</a>. Each private workspace is used by <b data-brand-entity>the authorised workspace organisation</b> to analyse its own customer data, plan marketing campaigns, and generate email, ad and landing-page content. It is not a consumer product; access is restricted to authorised users.</p>
 
 <p>Each brand workspace is private to its owner. Data and content created in one workspace are not visible to any other workspace.</p>
 
@@ -50,13 +51,17 @@
 <p>With your permission, the App counts page visits and measures page speed with Vercel Web Analytics and Speed Insights, which do not use cookies and do not identify you. It is off until you choose "Allow analytics", and a browser that sends Global Privacy Control is treated as having chosen "Essential only".</p>
 <p><button type="button" id="consent-change" onclick="window.LifecycleConsent &amp;&amp; window.LifecycleConsent.reset(); window.scrollTo(0,0);" style="min-height:44px;padding:8px 14px;border-radius:8px;border:1px solid currentColor;background:transparent;color:inherit;font:inherit;cursor:pointer">Change my cookie choice</button></p>
 
-<h2>Storage and retention</h2>
+<h2>Storage, retention and deletion</h2>
 <p>All data is encrypted in transit (TLS/HTTPS) and at rest. Workspaces are isolated so one brand's data is never accessible to another.</p>
-<p>Your sign-in session (a Supabase session token) lives in this browser and is ended when you sign out. Brand workspaces you create are saved to your account, private to it, or on this device when you are not signed in or the account database cannot be reached.</p>
-<p>Application data you create (campaign plans, generated content, knowledge-base entries) is stored in the App's Supabase database where the deployment has one, and, for convenience, in your browser's local storage. You can request deletion of your account record at any time (see Contact).</p>
+<ul>
+  <li><strong>Account data (Google profile &amp; session):</strong> Your Google account ID, name, verified email address and profile picture are kept in Supabase Auth while your account remains active. Your browser session token ends when you sign out.</li>
+  <li><strong>Workspace data:</strong> Brand settings, catalogues, campaign plans and generated assets are stored in the App's Supabase database (and in your browser's local storage for convenience) while the workspace remains active, or until removed by a workspace owner or via a deletion request. Browser-stored data remains until you sign out or clear browser storage.</li>
+  <li><strong>Operational logs and backups:</strong> Infrastructure security logs and automated database backups are retained on a rolling basis under our infrastructure providers' standard retention windows (Supabase, Cloudflare and Google Cloud) and expire automatically.</li>
+  <li><strong>Deletion requests:</strong> To permanently delete your account record and associated workspace data, email <a href="mailto:anchit.tandon@gmail.com">anchit.tandon@gmail.com</a> with the subject "Data Deletion Request". Requests are processed directly by the operator; residual copies in rolling provider backups expire on their standard automated schedule.</li>
+</ul>
 
 <h2>Sharing and disclosure</h2>
-<p>We do <strong>not</strong> sell, rent, or share your name, email address, Google profile or any personal information with third parties, and we do not share Google user data with advertising platforms. Data is processed only by the App and its infrastructure providers (Supabase for the account and application data, Vercel for hosting) acting on our behalf.</p>
+<p>We do <strong>not</strong> sell, rent, or share your name, email address, Google profile or any personal information with third parties, and we do not share Google user data with advertising platforms. Data is processed only by the App and its infrastructure providers (Supabase for account and application data, Cloudflare and Google Cloud for application hosting and delivery) acting on our behalf.</p>
 
 <h2>Third-party marketing platforms</h2>
 <p>Where a team connects the App to marketing platforms (for example ad or email platforms), the App reads reporting data in read-only mode to display analytics. That data belongs to the connecting organisation's own business accounts and is not obtained through your sign-in.</p>
@@ -65,15 +70,17 @@
 <p>You may request access to, correction of, or deletion of your personal data held by the App at any time via the contact below.</p>
 
 <h2>Contact</h2>
-<p>For privacy questions or data-deletion requests, contact <b data-brand-name>the workspace owner</b><span data-brand-contact></span>.</p>
-<p>The App itself is developed and operated by Anchit Tandon (Anchit's AI Hustle), <a href="mailto:anchit.tandon@gmail.com">anchit.tandon@gmail.com</a>, <a href="https://lifecycle-os.anchit-tandon.com">lifecycle-os.anchit-tandon.com</a>. To permanently delete your account and all associated workspace data, email that address with the subject "Data Deletion Request".</p>
+<p>Lifecycle OS is developed and operated by <strong>Anchit's AI Hustle (Anchit Tandon)</strong>. For privacy questions, Google user-data inquiries, or data-deletion requests, email <a href="mailto:anchit.tandon@gmail.com">anchit.tandon@gmail.com</a> (website: <a href="https://lifecycle-os.anchit-tandon.com/">https://lifecycle-os.anchit-tandon.com/</a>). To permanently delete your account and all associated workspace data, include the subject "Data Deletion Request".</p>
+<p>For questions specific to an organisation's internal workspace, you may also contact <b data-brand-name>your workspace administrator</b><span data-brand-contact></span>.</p>
 
 <section data-historical>
-<h2>Historical: sign-in with a mobile number and a PIN (28 September 2026 to 10 October 2026)</h2>
-<p>For a period sign-in used a mobile number and a 4-digit PIN. It is switched off: the App no longer accepts a number or a PIN, and a mobile-number sign-in left in a browser is ended the next time the App opens there (the brands it kept on that device are kept). Accounts of that kind held the mobile number with its country code, the name typed at sign-up and a salted hash of the PIN, never the PIN itself, in the account database or in that browser's local storage. You can ask for any such record to be deleted (see Contact).</p>
-<h2>Historical: sign-in with a Google account (5 October 2026 to 9 October 2026)</h2>
-<p>Google sign-in was also offered for a few days before the mobile-number sign-in replaced it, and is the sign-in again since 10 October 2026, as described above.</p>
+<h2>Archived notice: retired sign-in methods</h2>
+<p>Sign-in with Google is the only currently supported sign-in method. A temporary mobile-number and 4-digit PIN sign-in was retired on 10 October 2026 and is no longer accepted. Any legacy records from that period can be deleted on request via <a href="mailto:anchit.tandon@gmail.com">anchit.tandon@gmail.com</a>.</p>
 </section>
+
+<footer style="margin-top:40px;padding-top:16px;border-top:1px solid rgba(17,17,17,.14);font-size:13px">
+  <a href="/">Home</a> · <a href="/privacy">Privacy Policy</a> · <a href="/terms">Terms of Service</a>
+</footer>
 
 <script>
 /* White-labelled per brand: whoever is signed in sees THEIR own organisation
