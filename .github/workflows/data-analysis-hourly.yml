@@ -10,7 +10,7 @@ name: Hourly Data Analysis & Anomaly Alerts
 #
 # Required GitHub Actions secrets:
 #   CRON_SECRET  — same value as the Vercel CRON_SECRET environment variable
-#   SCHEDULER_BASE_URL (optional) — defaults to https://lifecycle-os-anchit-ai-hustle.vercel.app
+#   SCHEDULER_BASE_URL (optional) — defaults to https://lifecycle-os.anchit-tandon.com
 
 on:
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BASE="${SCHEDULER_BASE_URL:-https://lifecycle-os-anchit-ai-hustle.vercel.app}"
+          BASE="${SCHEDULER_BASE_URL:-https://lifecycle-os.anchit-tandon.com}"
           BASE="${BASE%/}"
           if [ -z "${CRON_SECRET:-}" ]; then
             echo "CRON_SECRET repo secret is not set." >&2
