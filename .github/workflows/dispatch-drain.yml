@@ -40,7 +40,7 @@ jobs:
           SCHEDULER_BASE_URL: ${{ secrets.SCHEDULER_BASE_URL }}
         run: |
           set -euo pipefail
-          BASE="${SCHEDULER_BASE_URL:-https://lifecycle-os-anchit-ai-hustle.vercel.app}"
+          BASE="${SCHEDULER_BASE_URL:-https://lifecycle-os.anchit-tandon.com}"
           BASE="${BASE%/}"
           if [ -z "${CRON_SECRET:-}" ]; then
             echo "CRON_SECRET repo secret is not set - add it under Settings -> Secrets and variables -> Actions." >&2

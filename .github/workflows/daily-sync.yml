@@ -17,7 +17,7 @@ name: Daily Intelligence Sync (noon IST + manual)
 # SETUP (one-time): add the repo secret(s) under Settings -> Secrets and variables
 # -> Actions:
 #   CRON_SECRET   = the same value as the Vercel CRON_SECRET env var
-#   SCHEDULER_BASE_URL (optional) = https://lifecycle-os-anchit-ai-hustle.vercel.app
+#   SCHEDULER_BASE_URL (optional) = https://lifecycle-os.anchit-tandon.com
 
 on:
   workflow_dispatch: {}            # manual "Run now" for the one-time run
@@ -40,7 +40,7 @@ jobs:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
           SCHEDULER_BASE_URL: ${{ secrets.SCHEDULER_BASE_URL }}
         run: |
-          BASE="${SCHEDULER_BASE_URL:-https://lifecycle-os-anchit-ai-hustle.vercel.app}"
+          BASE="${SCHEDULER_BASE_URL:-https://lifecycle-os.anchit-tandon.com}"
           if [ -z "$CRON_SECRET" ]; then
             echo "CRON_SECRET repo secret is not set — add it under Settings -> Secrets and variables -> Actions." >&2
             exit 1
