@@ -810,6 +810,11 @@ async function kbStatus(env) {
   // The queue half: what was enqueued, what the consumer did with it, and the
   // last delivery error if there was one.
   out.queue = await stateGet(env);
+  // The last five fires with both halves of each handoff, and anything that did
+  // not complete, so an absent consumer is a stated failure rather than a gap.
+  const runs = await markStaleRuns(env);
+  out.runs = runs;
+  out.gaps = runs.filter((r) => r.status !== 'done');
   return json(out);
 }
 
@@ -984,8 +989,24 @@ async function enqueueArticleJob(env, brandId) {
     row = await pickArticleBrand(env);
   }
   if (!row) return { enqueued: false, reason: 'no brand with a website' };
+  // Close out any earlier fire that never got a consumer before opening a new run.
+  await markStaleRuns(env);
   const at = new Date().toISOString();
-  await env.ARTICLES_QUEUE.send({ kind: 'article_brand', brand_id: row.id, name: row.name, enqueued_at: at });
+  const run = { id: at, at: at, enqueued_at: at, brand: row.name, brand_id: row.id, status: 'enqueued', consumer: null };
+  try {
+    await env.ARTICLES_QUEUE.send({ kind: 'article_brand', brand_id: row.id, name: row.name, enqueued_at: at });
+  } catch (e) {
+    run.status = 'enqueue_failed';
+    run.error = String((e && e.message) || e).slice(0, 300);
+    const failed = await runsGet(env);
+    failed.unshift(run);
+    await runsPut(env, failed);
+    await statePut(env, { last_error: { at: at, brand: row.name, message: 'enqueue failed: ' + run.error } });
+    return { enqueued: false, error: run.error, brand: row.name, brand_id: row.id };
+  }
+  const runs = await runsGet(env);
+  runs.unshift(run);
+  await runsPut(env, runs);
   await statePut(env, { last_enqueued: { at: at, brand: row.name, brand_id: row.id } });
   return { enqueued: true, brand: row.name, brand_id: row.id, at: at };
 }
@@ -1016,6 +1037,41 @@ async function statePut(env, patch) {
     const cur = (await stateGet(env)) || {};
     await env.ARTICLES_STATE.put('last', JSON.stringify(Object.assign(cur, patch)));
   } catch (e) {}
+}
+
+// The last five runs, each holding both halves of the handoff: what the fire
+// enqueued and what the consumer did with it. A run that enqueued and never got
+// a consumer record says so itself, so a silent gap cannot hide behind a
+// timestamp nobody reads.
+const RUN_HISTORY = 5;
+const RUN_GRACE_MS = 15 * 60000;
+
+async function runsGet(env) {
+  if (!env || !env.ARTICLES_STATE) return [];
+  try {
+    const v = await env.ARTICLES_STATE.get('runs');
+    return v ? JSON.parse(v) : [];
+  } catch (e) { return []; }
+}
+
+async function runsPut(env, runs) {
+  if (!env || !env.ARTICLES_STATE) return;
+  try { await env.ARTICLES_STATE.put('runs', JSON.stringify(runs.slice(0, RUN_HISTORY))); } catch (e) {}
+}
+
+async function markStaleRuns(env) {
+  const runs = await runsGet(env);
+  const now = Date.now();
+  let changed = false;
+  for (const r of runs) {
+    if (r.status === 'enqueued' && now - Date.parse(r.enqueued_at || r.at) > RUN_GRACE_MS) {
+      r.status = 'no_consumer';
+      r.note = 'enqueued, no consumer record within ' + Math.round(RUN_GRACE_MS / 60000) + ' minutes';
+      changed = true;
+    }
+  }
+  if (changed) await runsPut(env, runs);
+  return runs;
 }
 
 // articlesRun answers with a Response; the consumer needs the numbers.
@@ -1088,6 +1144,31 @@ export default {
       try {
         if (job.kind !== 'article_brand' || !job.brand_id) { msg.ack(); continue; }
         const out = await articlesRunForBrand(env, job.brand_id);
+        const consumer = {
+          at: new Date().toISOString(),
+          written: out.written,
+          failed: out.failed.length,
+          engines: out.engines,
+          candidates: out.candidates,
+          ms: out.ms,
+          errors: out.failed.slice(0, 3).map((f) => String((f && f.why) || '').slice(0, 200)),
+        };
+        // Close the run this message came from, so the record shows the fire and
+        // its consumer together rather than two loose timestamps.
+        const runs = await runsGet(env);
+        let matched = false;
+        for (const r of runs) {
+          if (r.status !== 'done' && ((job.enqueued_at && r.enqueued_at === job.enqueued_at) || (!job.enqueued_at && r.brand_id === job.brand_id))) {
+            r.consumer = consumer;
+            r.status = 'done';
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          runs.unshift({ id: job.enqueued_at || consumer.at, at: consumer.at, enqueued_at: job.enqueued_at || null, brand: job.name || job.brand_id, brand_id: job.brand_id, status: 'done', consumer: consumer, note: 'consumer record with no matching enqueue' });
+        }
+        await runsPut(env, runs);
         await statePut(env, {
           last_consumer: {
             at: new Date().toISOString(),
