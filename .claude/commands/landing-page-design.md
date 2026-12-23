@@ -19,6 +19,8 @@ price, URL, claim, colour, typeface and name on the page comes from the ACTIVE b
 A fact the brand has not published is written `[DATA REQUIRED BEFORE LAUNCH: field, product, region]`,
 never filled with a plausible value.
 
+**Design references.** For a new page or a new direction, start with `.claude/skills/website-creation/SKILL.md` (Taste searches). The resolved brand record still fixes colours, type, logo and every fact; references give layout and composition only.
+
 A landing page is not a homepage. A homepage serves many intents; a landing page wins one:
 **one offer → one audience → one primary action.** Part A decides what the page says and how it
 is structured; Part B is the visual system. Work through A before touching B.

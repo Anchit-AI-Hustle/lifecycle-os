@@ -298,3 +298,22 @@ Check every asset and interaction against the launch checklist:
 - **Best for:** Mobile app launches, consumer tech, iOS/Android products.
 - **Built with:** Three.js extruded phone body with physical glass screen, dynamic 2D canvas texture.
 - **Key Features:** Fully functional live canvas app UI rendered to 3D phone screen at 30fps, 3 floating parallax UI cards, drag inertia rotation with spring snap-back.
+
+---
+
+## Taste references (uses `.claude/skills/website-creation/SKILL.md`)
+
+### Check that Taste works
+```text
+Use Taste to find three references for a [mood] [type of business] website. Show me each one and tell me what you like about it.
+```
+
+### Build from the one you like
+```text
+Build me a website for [your business]. Use [reference site] from Taste as the main reference for the colors, the type, and the style. Give my site its own name, words, and layout so it is inspired by that site and not a copy of it. When you're done, open the page, look at it, and fix anything that is cut off or overlapping.
+```
+
+### Save credits (add to either prompt)
+```text
+Only use Taste searches. Don't run any extractions unless I say so.
+```

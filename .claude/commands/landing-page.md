@@ -14,6 +14,8 @@ the ACTIVE brand's own record, never from tenant zero. A field the brand has not
 published is written `[DATA REQUIRED BEFORE LAUNCH: field, product, region]` -
 never filled with a plausible value.
 
+**Design references.** For a new page or a new direction, start with `.claude/skills/website-creation/SKILL.md` (Taste searches). The resolved brand record still fixes colours, type, logo and every fact; references give layout and composition only.
+
 Craft rules — structure, motion law, output contract: `docs/creative-craft-contract.md` (§1 Landing pages).
 Strategy, copy and visual system (intake, structure, layout A-D, type scale, motion, the tagline reveal): `/landing-page-design`.
 
