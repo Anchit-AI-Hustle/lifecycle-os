@@ -5,6 +5,8 @@ description: Build a new section for this website. Use when the user asks to add
 
 # New section
 
+Building a whole new page or site, or changing its design direction? Start with `.claude/skills/website-creation/SKILL.md`. Stay here for one section of an existing page.
+
 Follow these steps to build a new section:
 1. Read the Design section of `CLAUDE.md`.
 2. Ask for the section's content if it has not been given.
