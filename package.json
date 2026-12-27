@@ -80,7 +80,7 @@
     "@capacitor/core": "^9.2.0",
     "@capacitor/ios": "^8.5.3",
     "@mediabunny/aac-encoder": "1.66.8",
-    "@neondatabase/serverless": "^1.2.1",
+    "@neondatabase/serverless": "^1.2.2",
     "@sparticuz/chromium": "153.0.0",
     "@vercel/speed-insights": "^2.1.1",
     "google-auth-library": "^11.3.4",
