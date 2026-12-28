@@ -26,6 +26,19 @@ export const ARTICLES_PER_BRAND = 5;
 export const ARTICLES_PER_RUN = 20;
 const MAX_SITEMAPS = 4;
 const MAX_URLS_SCANNED = 400;
+// A sitemap index can point at another index: Nykaa's robots.txt names
+// /sitemap-v2/sitemap-index.xml, whose first child is the beauty-blog index,
+// whose children are the per-topic maps that finally hold article URLs. Three
+// levels covers that shape; the fetch budget stops a big site from eating the
+// invocation's subrequests.
+const MAX_INDEX_DEPTH = 3;
+const MAX_SITEMAP_FETCHES = 14;
+const ARTICLE_TARGET = 240;
+const PER_MAP_URLS = 40;
+// Statuses that mean the site refused us rather than that it has no map. A run
+// that only ever saw these did not find "no news": it was turned away, and it
+// must say so instead of reporting an empty feed.
+const BLOCKED_STATUSES = [0, 401, 403, 405, 429, 451, 500, 502, 503, 504];
 
 const UA = 'Mozilla/5.0 (compatible; lifecycle-os-articles/1.0; +https://lifecycle-os.anchit-tandon.com)';
 
@@ -59,6 +72,20 @@ async function get(url, accept) {
   } catch (e) {
     return { ok: false, status: 0, text: '', error: String((e && e.message) || e) };
   }
+}
+
+// The publisher's own declaration of its sitemaps. robots.txt is the one place a
+// site states the real map path; guessing /sitemap.xml is what made every Nykaa
+// run come back empty while the site was answering 503 to the guesses.
+async function robotsSitemaps(origin) {
+  const r = await get(origin + '/robots.txt', 'text/plain');
+  const seen = { source: origin + '/robots.txt', status: r.status, note: r.status === 0 ? 'fetch failed' : String(r.status) };
+  if (!r.ok) return { urls: [], seen };
+  const out = [];
+  const re = /^[ \t]*sitemap[ \t]*:[ \t]*(\S+)[ \t]*$/gim;
+  let m;
+  while ((m = re.exec(r.text)) !== null) out.push(m[1]);
+  return { urls: out.slice(0, 3), seen };
 }
 
 function locs(xml) {
@@ -128,29 +155,67 @@ export async function discover(base, feedOverride) {
     const f = await get(feedOverride, 'application/rss+xml,application/xml,text/xml');
     tried.push({ source: feedOverride, status: f.status, note: f.status === 0 ? 'fetch failed' : String(f.status) });
     if (f.ok) feedLinks(f.text).forEach((u) => { if (!found.has(u)) found.set(u, null); });
-    if (found.size) return { origin, tried, urls: Array.from(found.entries()).map(([url, lastmod]) => ({ url, lastmod })) };
+    if (found.size) return { origin, tried, blocked: false, urls: Array.from(found.entries()).map(([url, lastmod]) => ({ url, lastmod })) };
   }
 
   const note = (r) => (r.status === 0 ? 'fetch failed: ' + String(r.error || 'no detail').slice(0, 80) : String(r.status));
+
+  const entries = [];
+  const robots = await robotsSitemaps(origin);
+  tried.push(robots.seen);
+  robots.urls.forEach((u) => { if (entries.indexOf(u) < 0) entries.push(u); });
   for (const path of ['/sitemap.xml', '/sitemap_index.xml', '/sitemap-index.xml']) {
-    const r = await get(origin + path, 'application/xml,text/xml');
-    tried.push({ source: origin + path, status: r.status, note: note(r) });
-    if (!r.ok || !/<(urlset|sitemapindex)/i.test(r.text)) continue;
-    const children = /<sitemapindex/i.test(r.text) ? locs(r.text).slice(0, MAX_SITEMAPS) : [];
-    if (children.length) {
-      for (const child of children) {
-        const c = await get(child, 'application/xml,text/xml');
-        tried.push({ source: child, status: c.status, note: note(c) });
-        if (!c.ok) continue;
-        const lm = lastmods(c.text);
-        locs(c.text).forEach((u) => { if (!found.has(u)) found.set(u, lm[u] || null); });
-        if (found.size >= MAX_URLS_SCANNED) break;
-      }
-    } else {
-      const lm = lastmods(r.text);
-      locs(r.text).forEach((u) => { if (!found.has(u)) found.set(u, lm[u] || null); });
+    const u = origin + path;
+    if (entries.indexOf(u) < 0) entries.push(u);
+  }
+
+  const articleCount = () => {
+    let n = 0;
+    found.forEach((v, u) => { if (looksLikeArticle(u)) n += 1; });
+    return n;
+  };
+
+  const queue = entries.map((u) => ({ url: u, depth: 0 }));
+  let fetches = 0;
+  while (queue.length && fetches < MAX_SITEMAP_FETCHES && found.size < MAX_URLS_SCANNED) {
+    const node = queue.shift();
+    const r = await get(node.url, 'application/xml,text/xml');
+    fetches += 1;
+    tried.push({ source: node.url, status: r.status, note: note(r) });
+    if (!r.ok) continue;
+    if (/<sitemapindex/i.test(r.text)) {
+      if (node.depth >= MAX_INDEX_DEPTH) continue;
+      // Which child to spend a fetch on: a name that says "articles" is a better
+      // bet than one that says "products", and the blog's own index names every
+      // child after the blog, so the penalty side has to do the work there.
+      const score = (k) => {
+        let v = 0;
+        if (/(blog|article|news|post|stor|insight|press)/i.test(k)) v += 2;
+        if (/(product|collection|categor|\/dp|review|faq|tag|author|sitemap-v2)/i.test(k)) v -= 3;
+        return v;
+      };
+      const ordered = locs(r.text).map((k, i) => ({ k, i, v: score(k) }))
+        .sort((a, b) => (b.v - a.v) || (a.i - b.i))
+        .slice(0, MAX_SITEMAPS)
+        .map((x) => x.k);
+      ordered.reverse().forEach((k) => queue.unshift({ url: k, depth: node.depth + 1 }));
+      continue;
     }
-    if (found.size) break;
+    if (!/<urlset/i.test(r.text)) continue;
+    const lm = lastmods(r.text);
+    // Take the newest few from each map rather than everything from one: a store
+    // can publish fifty thousand product URLs, and the point here is the newest
+    // articles across topics, not the biggest map.
+    const fresh = locs(r.text)
+      .filter((u) => !found.has(u))
+      .map((u) => ({ u, lm: lm[u] || '' }))
+      .sort((a, b) => String(b.lm).localeCompare(String(a.lm)))
+      .slice(0, PER_MAP_URLS);
+    for (const x of fresh) {
+      if (found.size >= MAX_URLS_SCANNED) break;
+      found.set(x.u, x.lm || null);
+    }
+    if (articleCount() >= ARTICLE_TARGET) break;
   }
 
   if (!found.size) {
@@ -164,7 +229,9 @@ export async function discover(base, feedOverride) {
     }
   }
 
-  return { origin, tried, urls: Array.from(found.entries()).map(([url, lastmod]) => ({ url, lastmod })) };
+  // Turned away everywhere we looked, versus looked and found nothing.
+  const blocked = !found.size && tried.length > 0 && tried.every((t) => BLOCKED_STATUSES.indexOf(t.status) >= 0);
+  return { origin, tried, blocked, urls: Array.from(found.entries()).map(([url, lastmod]) => ({ url, lastmod })) };
 }
 
 // ── the write half ─────────────────────────────────────────────────────────

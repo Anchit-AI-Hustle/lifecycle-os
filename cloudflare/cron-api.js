@@ -533,7 +533,9 @@ async function articlesDryRun(env, onlyBrand) {
     entry.urls_in_map = found.urls.length;
     entry.article_like = arts.length;
     if (!found.urls.length) {
-      entry.note = 'no sitemap and no feed: skipped, not scraped';
+      entry.note = found.blocked
+        ? 'every source refused the request (bot wall or server error), not an empty feed'
+        : 'no sitemap and no feed: skipped, not scraped';
       out.brands.push(entry);
       continue;
     }
@@ -589,7 +591,14 @@ async function articlesRun(env, onlyBrand) {
     const entry = { id: w.id, name: w.name, website: w.website, written: 0, failed: [], known: 0 };
     const found = await discover(w.website, FEEDS[w.id]);
     const arts = found.urls.filter((u) => looksLikeArticle(u.url));
-    if (!found.urls.length) { entry.state = 'no_sitemap_or_feed'; out.brands.push(entry); continue; }
+    if (!found.urls.length) {
+      // Turned away everywhere is not the same as nothing published, and the
+      // difference decides whether a person needs to look.
+      entry.state = found.blocked ? 'blocked' : 'no_sitemap_or_feed';
+      entry.statuses = found.tried.slice(0, 6).map((t) => t.source + ' ' + t.status);
+      out.brands.push(entry);
+      continue;
+    }
     if (!arts.length) { entry.state = 'product_sitemap_only'; out.brands.push(entry); continue; }
     arts.sort((a, b) => String(b.lastmod || '').localeCompare(String(a.lastmod || '')));
 
@@ -1087,6 +1096,7 @@ async function articlesRunForBrand(env, brandId) {
     engines: b.engines || {},
     candidates: b.candidates || 0,
     state: b.state || null,
+    statuses: b.statuses || [],
     ms: body.ms || null,
   };
 }
@@ -1150,23 +1160,29 @@ export default {
           failed: out.failed.length,
           engines: out.engines,
           candidates: out.candidates,
+          state: out.state || null,
+          statuses: out.statuses || [],
           ms: out.ms,
           errors: out.failed.slice(0, 3).map((f) => String((f && f.why) || '').slice(0, 200)),
         };
+        // A crawl the site refused is a failure, not an empty feed: it goes in
+        // gaps so the next person sees it without reading status codes.
+        const blocked = out.state === 'blocked';
         // Close the run this message came from, so the record shows the fire and
         // its consumer together rather than two loose timestamps.
         const runs = await runsGet(env);
         let matched = false;
         for (const r of runs) {
-          if (r.status !== 'done' && ((job.enqueued_at && r.enqueued_at === job.enqueued_at) || (!job.enqueued_at && r.brand_id === job.brand_id))) {
+          if (r.status !== 'done' && r.status !== 'blocked' && ((job.enqueued_at && r.enqueued_at === job.enqueued_at) || (!job.enqueued_at && r.brand_id === job.brand_id))) {
             r.consumer = consumer;
-            r.status = 'done';
+            r.status = blocked ? 'blocked' : 'done';
+            if (blocked) r.note = 'crawl was refused by the site; nothing could be discovered';
             matched = true;
             break;
           }
         }
         if (!matched) {
-          runs.unshift({ id: job.enqueued_at || consumer.at, at: consumer.at, enqueued_at: job.enqueued_at || null, brand: job.name || job.brand_id, brand_id: job.brand_id, status: 'done', consumer: consumer, note: 'consumer record with no matching enqueue' });
+          runs.unshift({ id: job.enqueued_at || consumer.at, at: consumer.at, enqueued_at: job.enqueued_at || null, brand: job.name || job.brand_id, brand_id: job.brand_id, status: blocked ? 'blocked' : 'done', consumer: consumer, note: blocked ? 'crawl was refused by the site; nothing could be discovered' : 'consumer record with no matching enqueue' });
         }
         await runsPut(env, runs);
         await statePut(env, {
